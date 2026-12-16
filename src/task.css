@@ -1,0 +1,9 @@
+
+#bubble.task-on>.bubble-content{display:none!important}
+#bubble.task-on{pointer-events:none}
+#task-panel{position:absolute;top:29px;left:47px;width:260px;pointer-events:none;color:var(--theme-text)}
+#task-panel header{color:var(--theme-accent);gap:7px;height:27px}
+#task-panel header b{font-size:19px;font-weight:700}
+#task-panel small{font-size:15px;font-weight:550;font-variant-numeric:tabular-nums;color:var(--theme-muted)}
+#task-copy{margin:7px auto 5px;height:108px;line-height:27px;font-size:19px;font-weight:550;word-break:break-all;overflow:hidden;align-content:center;text-align:center}
+#task-info{font-size:15px;font-weight:600;color:var(--theme-muted);line-height:21px;white-space:pre}

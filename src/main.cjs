@@ -40,6 +40,7 @@ function notifyAccountReset(event) {
   });
   broadcast();
 }
+let progress;
 let widget, settingsWindow, chatWindow, chatService, tray, source, timer, controlServer, library, desktopMonitor, stopAuthWatch, authRefreshTimer;
 let resetForecastSource;
 let followRegistered = null, followLaunchGeneration = 0, refreshGeneration = 0;
@@ -400,6 +401,7 @@ function updateTray() {
   tray.setToolTip(t('Codex 女仆 · 额度与陪伴'));
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: t('显示女仆 · Ctrl+Alt+M'), click: show },
+    ...(progress ? [progress.menu()] : []),
     { label: t('刷新额度'), click: () => refresh() },
     { label: t('桌宠聊天'), click: openChatManager },
     { label: t('切换形象'), submenu: characterMenuItems() },
@@ -899,6 +901,16 @@ else {
     globalShortcut.register('Control+Alt+M', () => widget.isVisible() ? hide() : show());
     globalShortcut.register('Control+Alt+Q', () => action('bounce'));
     globalShortcut.register('Control+Alt+Shift+M', () => updateSettings({ clickThrough: !settings.clickThrough }));
+    if (!demoMode) {
+      progress = require('./progress.cjs').attach({
+        dataDir, widget: () => widget, shortcut: globalShortcut, refreshTray: updateTray, translate: t,
+        visible: () => !!widget && !widget.isDestroyed() && widget.isVisible() && !widgetManuallyHidden,
+      });
+      ipcMain.on('task-seen', (event, at) => {
+        if (event.sender === widget?.webContents && Number.isFinite(at)) progress.diag.ack = at;
+      });
+      updateTray();
+    }
     await startControl(); show(); schedule(); refresh(); accountAlarm?.start();
     resetForecastSource.setEnabled(!settings.bubbleHiddenPages?.includes('resetForecast'));
   }).catch(error => { dialog.showErrorBox(t('Codex 女仆启动失败'), t(error.message)); app.quit(); });
@@ -930,6 +942,6 @@ app.on('before-quit', event => {
   try { chatService?.close(); } catch { event.preventDefault(); return; }
   cancelPose(true);
   accountAlarm?.close();
-  quitting = true; resetForecastSource?.close(); clearInterval(timer); clearTimeout(authRefreshTimer); windowMode?.close(); stopAuthWatch?.(); desktopMonitor?.stop(); globalShortcut.unregisterAll(); source?.close(); controlServer?.close();
+  quitting = true; progress?.close(); resetForecastSource?.close(); clearInterval(timer); clearTimeout(authRefreshTimer); windowMode?.close(); stopAuthWatch?.(); desktopMonitor?.stop(); globalShortcut.unregisterAll(); source?.close(); controlServer?.close();
   if (ownsControl) try { fs.unlinkSync(path.join(dataDir, 'control.json')); } catch {}
 });
