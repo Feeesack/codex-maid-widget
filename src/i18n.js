@@ -99,6 +99,10 @@
   }
   register({
     '显示女仆 · Ctrl+Alt+M': 'Show companion · Ctrl+Alt+M',
+    '任务进度': 'Task progress', '任务进度 · Ctrl+Alt+J': 'Task progress · Ctrl+Alt+J',
+    '任务进度（快捷键被占用）': 'Task progress (shortcut unavailable)',
+    '开始处理': 'Starting', '当前步骤': 'Current step', '已回复': 'Replied', '已停止': 'Stopped',
+    '{count} 次操作': '{count} operations',
     '刷新额度': 'Refresh quota', '切换形象': 'Change character', '设置': 'Settings',
     '鼠标穿透 · Ctrl+Alt+Shift+M': 'Click-through · Ctrl+Alt+Shift+M',
     '始终置顶': 'Always on top', '仅在 Codex 窗口内显示': 'Show only inside the Codex window',

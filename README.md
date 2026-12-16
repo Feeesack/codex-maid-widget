@@ -47,6 +47,9 @@ The installers don't yet have developer distribution certificates. The Mac app i
 
 ## Features
 
+- On Windows, opt in to **Task progress** with the tray menu or Ctrl+Alt+J. The bubble shows short excerpts from local Codex Desktop progress while the widget is visible.
+
+
 - Quota percentages and reset countdowns, with support for multiple quota buckets. Updates happen automatically, or when you click refresh.
 - Local token totals for today, this week, and the most recently completed turn.
 - A bounce and optional short sound when the widget sees a newly completed turn: “duang.” You can also click the character or use a shortcut to trigger it yourself.

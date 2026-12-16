@@ -54,6 +54,8 @@ contextBridge.exposeInMainWorld('maid', {
   removeCharacter: id => ipcRenderer.invoke('remove-character', id),
   drag: phase => { if (['start','move','end'].includes(phase)) ipcRenderer.send('drag-' + phase); },
   pointerRegion: inside => ipcRenderer.send('pointer-region', !!inside),
+  onTask: callback => { ipcRenderer.on('task-progress', (_event, value) => callback(value)); },
+  taskSeen: at => ipcRenderer.send('task-seen', at),
   onState: callback => { const listener = (_event, value) => callback(value); ipcRenderer.on('state', listener); return () => ipcRenderer.removeListener('state', listener); },
   onBounce: callback => { const listener = () => callback(); ipcRenderer.on('bounce', listener); return () => ipcRenderer.removeListener('bounce', listener); },
   onAccountReset: callback => { const listener = (_event, value) => callback(value); ipcRenderer.on('account-reset', listener); return () => ipcRenderer.removeListener('account-reset', listener); },

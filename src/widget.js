@@ -623,6 +623,7 @@ function reveal() {
   if (enabled && current?.settings.autoHideSeconds && !miniChat?.isExpanded) hideTimer = setTimeout(() => setBubbleVisible(false), current.settings.autoHideSeconds * 1000);
 }
 function setBubbleVisible(visible) {
+  if (!visible && $('bubble').classList.contains('task-on')) return;
   if (!visible) miniChat?.setExpanded(false, false);
   $('bubble').classList.toggle('hidden-bubble', !visible);
   $('bubble').inert = !visible;
