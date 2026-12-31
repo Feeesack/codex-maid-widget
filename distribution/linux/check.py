@@ -64,6 +64,29 @@ def window(title):
     return xdo('search', '--onlyvisible', '--name', '^' + title + '$', optional=True).splitlines()
 
 
+def wait_for_restored_widget(app, wid):
+    # Openbox can still be reparenting the X11 frame when Electron first
+    # reports visibility. Require a stable view of the original window.
+    stable = 0
+    last = {}
+
+    def restored():
+        nonlocal stable
+        assert app.poll() is None, 'Original process exited during restore'
+        assert json.loads(CONTROL.read_text())['pid'] == app.pid, 'Control owner changed'
+        visible = status()['visible']
+        ids = window('Codex 女仆')
+        last.update(visible=visible, count=len(ids), original=wid in ids)
+        stable = stable + 1 if visible and ids == [wid] else 0
+        return stable >= 3
+
+    try:
+        wait_for('single instance restore', restored, 40)
+    except AssertionError:
+        print('Last observed restore state', last)
+        raise
+
+
 def geometry(wid):
     raw = xdo('getwindowgeometry', '--shell', wid)
     props = dict(line.split('=', 1) for line in raw.splitlines())
@@ -211,9 +234,7 @@ def check_demo():
         tray_click('隐藏挂件')
         wait_for('tray hide', lambda: not status()['visible'] and not window('Codex 女仆'))
         subprocess.run(['gio', 'launch', DESKTOP], cwd=HOME, timeout=60, check=True)
-        wait_for('single instance restore', lambda: status()['visible'] and window('Codex 女仆'))
-        assert json.loads(CONTROL.read_text())['pid'] == app.pid
-        assert len(window('Codex 女仆')) == 1
+        wait_for_restored_widget(app, wid)
         tray_click('重置位置')
         wait_for('tray reset', lambda: geometry(wid) == (1052, 512, 228, 288))
         print('PASS tray hide, .desktop launch restore, single instance, reset')
