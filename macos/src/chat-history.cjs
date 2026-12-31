@@ -7,6 +7,7 @@ const { ChatJournal } = require('./chat-journal.cjs');
 const { terms, queryTerms, scriptGroup, explicitAliases, reciprocalRankFusion, rerankNear, evidenceDuplicate } = require('./chat-search.cjs');
 const { SemanticEncoder, fingerprint: semanticFingerprint } = require('./chat-semantic.cjs');
 const { tokens } = require('./chat-policy.cjs');
+const { isRevisionExclusion } = require('./chat-memory.cjs');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -159,10 +160,16 @@ class ChatHistory {
     }
     if (row.kind === 'original') {
       const source = row.ref.split('/').slice(0, 2).join('/');
-      for (const module of ['persona', 'userView', 'facts']) if (this.memory?.getModule(module).exclusions.some(item => item.sourceRefs?.includes(source)) && intent !== 'history') return false;
+      if (intent !== 'history' && this._sourceExcluded(source)) return false;
     }
     if (intent !== 'history' && row.metadata?.sources?.length && !this._sourceRefsEffective(row.metadata.sources)) return false;
     return true;
+  }
+  _sourceExcluded(source) {
+    return ['persona', 'userView', 'facts'].some(module => {
+      const exclusions = typeof this.memory?.checkpointExclusions === 'function' ? this.memory.checkpointExclusions(module) : this.memory?.getModule(module).exclusions || [];
+      return exclusions.some(item => !isRevisionExclusion(item, { module }) && item.sourceRefs?.includes(source));
+    });
   }
   _savedSummary(reference) {
     const match = SUMMARY_REF.exec(reference); if (!match) return null;
@@ -177,7 +184,7 @@ class ChatHistory {
     for (const ref of refs) {
       if (visited.has(ref)) continue; visited.add(ref); if (visited.size > 512) return false;
       const source = /^(C-[\w-]+\/M\d+)/.exec(ref)?.[1];
-      if (source && ['persona', 'userView', 'facts'].some(module => this.memory?.getModule(module).exclusions.some(item => item.sourceRefs?.includes(source)))) return false;
+      if (source && this._sourceExcluded(source)) return false;
       if (/^[PVF]-/.test(ref) && !this.memory?.filterEvidence(ref).allowed) return false;
       const row = /^L/.test(ref) ? this._row(ref) : null;
       if (row?.metadata.sources && !this._sourceRefsEffective(row.metadata.sources, visited)) return false;

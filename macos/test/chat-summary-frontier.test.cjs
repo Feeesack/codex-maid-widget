@@ -39,6 +39,17 @@ function assertUnchanged(tree, snapshot) {
   for (const [reference, before] of snapshot) assert.deepEqual(bytes(tree, reference), before, reference);
 }
 
+test('frontier leaf, prime and formal parent guides are locally repaired without repeated generation or artifact mutation', async t => {
+  const tree=fixture(t),fallback='请根据来源引用回查原始记录。',outputs=[];let primes=0,parents=0;
+  for(let index=1;index<=4;index++){
+    const source={...leafContent(`C-frontier-${index}`),guide:''},sourceBefore=JSON.stringify(source);
+    const args=request(index,{content:source,compact:async data=>{primes++;const value={...prime(data),guide:' \n '};outputs.push({value,before:JSON.stringify(value)});return value;},summarize:async data=>{parents++;const value={...merge(data),guide:''};outputs.push({value,before:JSON.stringify(value)});return value;}});
+    const result=await tree.publishLeaf(args);assert.equal(tree.read(result.leaf).content.guide,fallback);assert.equal(JSON.stringify(source),sourceBefore);assert.equal(tree.read(result.leaf).content.text,source.text);if(index<4)assert.equal(tree.readPrime(result.leaf).content.guide,fallback);else assert.equal(tree.read(result.root).content.guide,fallback);
+    assert.equal((await tree.publishLeaf(args)).reused,true);
+  }
+  assert.equal(primes,3);assert.equal(parents,1);for(const {value,before}of outputs)assert.equal(JSON.stringify(value),before);
+});
+
 test('one through seventeen sources append small primes and integrate every fourth leaf with level-correct children', async t => {
   const tree = fixture(t), primes = [], formal = [], leaves = [];
   const expectedFormal = new Map([[4, [2]], [8, [2, 3]], [12, [2, 3]], [16, [2, 3]]]);

@@ -54,8 +54,8 @@ The original DSH default duck pair (Ya1.mp3 / Ya2.mp3) is bundled byte-for-byte
 from upstream commit 5247dd6813d6e4430728f39ccc63d43cda046022. This audio
 is separate from the project MIT and artwork CC BY 4.0 licenses; no MIT or
 CC0 grant is asserted. Upstream excludes assets/** from MIT, describes an
-as-is scope for its own plugin and grants no relicensing. An independent
-original source or redistribution license has not been verified. See
+as-is scope for its own plugin and grants no relicensing. The maintainer confirms separate permission to distribute these two
+sounds with Codex Maid Widget. No further rights are granted. See
 assets/audio/DSH-PROVENANCE.txt and docs/interaction-audio.md.
 
 OpenAI mark
@@ -91,8 +91,8 @@ is retained in licenses/multilingual-e5-MIT.txt. The model weights are not
 covered by this project's artwork license. Inference runs locally; model
 preparation is an explicit build step using pinned revisions and checksums.
 
-The production runtime includes @huggingface/transformers 3.8.1 (Apache-2.0),
-onnxruntime-node and onnxruntime-common 1.21.0 (MIT), and Sharp 0.34.5
+The production runtime includes @huggingface/transformers 4.3.2 (Apache-2.0),
+onnxruntime-node and onnxruntime-common 1.30.0 (MIT), and Sharp 0.35.5
 (Apache-2.0), with their dependency-specific licenses and third-party notices.
 Retain the original LICENSE and NOTICE files within distributed dependency
 packages; these notices do not relicense those dependencies as project code.

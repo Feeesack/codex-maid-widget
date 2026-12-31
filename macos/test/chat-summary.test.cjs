@@ -8,6 +8,21 @@ const content=c=>({text:`经历${c}`,guide:'原文下查',entries:[{text:`经历
 const summarize=async({children})=>({text:'时期概括',guide:'按直接下级下查',entries:children.map(c=>({text:c.content.text,refs:[`${c.ref}#I01`]}))});
 function fixture(t){const root=fs.mkdtempSync(path.join(os.tmpdir(),'maid-tree-中文 '));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));return new SummaryTree({projectRoot:root,countTokens:meter,resolveSource:()=>true});}
 
+test('empty navigation guides are locally filled for legacy leaf and parent publication without mutating model output',async t=>{
+ const tree=fixture(t),fallback='请根据来源引用回查原始记录。',leaf={...content('C-guide-one'),guide:''},before=JSON.stringify(leaf);Object.freeze(leaf.entries[0].refs);Object.freeze(leaf.entries[0]);Object.freeze(leaf.entries);Object.freeze(leaf);
+ const first=await tree.publishLeaf({conversationId:'C-guide-one',sourceFingerprint:digest('guide-one'),sourceComplete:true,content:leaf});assert.equal(tree.read(first.leaf).content.guide,fallback);assert.equal(tree.read(first.leaf).content.text,leaf.text);assert.equal(JSON.stringify(leaf),before);
+ let requests=0,parentOutput,parentBefore;const args={conversationId:'C-guide-two',sourceFingerprint:digest('guide-two'),sourceComplete:true,content:{...content('C-guide-two'),guide:' \n\t '},summarize:async({children})=>{requests++;parentOutput={text:'Synthetic complete parent text.',guide:'',entries:children.map(child=>({text:child.content.text,refs:[`${child.ref}#I1`]}))};parentBefore=JSON.stringify(parentOutput);return parentOutput;}};
+ const result=await tree.publishLeaf(args),parent=tree.read(result.root);assert.equal(parent.content.guide,fallback);assert.equal(parent.content.text,parentOutput.text);assert.ok(parent.content.entries.every(entry=>entry.refs.every(reference=>reference.endsWith('#I01'))));assert.equal(JSON.stringify(parentOutput),parentBefore);assert.equal((await tree.publishLeaf(args)).reused,true);assert.equal(requests,1);
+});
+
+test('local guide and child-entry notation repair never invent missing text or provenance',t=>{
+ const tree=fixture(t),id='L1-11111111-1111-1111-1111-111111111111',reference=id+'@v1',child={id,version:1,content:{entries:[{id:'I01',text:'Synthetic first entry',refs:['C-one/M000001/P01']}]}};
+ const make=ref=>({text:'Synthetic unchanged text',guide:'',entries:[{text:'Synthetic first entry',refs:[ref]}]});
+ assert.equal(tree.validateContent(make(reference+'/I1'),[child]).entries[0].refs[0],reference+'#I01');assert.equal(tree.validateContent(make(reference+'#I001'),[child]).entries[0].refs[0],reference+'#I01');
+ const ambiguous={...child,content:{entries:[...child.content.entries,{id:'I001',text:'A different named entry'}]}};assert.throws(()=>tree.validateContent(make(reference+'#I1'),[ambiguous]),/DIRECT_CHILD/);assert.throws(()=>tree.validateContent(make(reference+'#I2'),[child]),/DIRECT_CHILD/);assert.throws(()=>tree.validateContent(make(reference+'#I1'),[reference]),/DIRECT_CHILD/);
+ assert.throws(()=>tree.validateContent({...make('C-one/M000001/P01'),text:undefined},[],{leaf:true,conversationId:'C-one'}),/CONTENT_INVALID/);assert.throws(()=>tree.validateContent({...make('C-one/M000001/P01'),entries:[{text:'',refs:['C-one/M000001/P01']}]},[],{leaf:true,conversationId:'C-one'}),/SOURCE_REQUIRED/);assert.throws(()=>tree.validateContent({...make('C-one/M000001/P01'),entries:[{text:'Known text',refs:[]}]},[],{leaf:true,conversationId:'C-one'}),/SOURCE_REQUIRED/);assert.throws(()=>tree.validateContent(make('C-other/M000001/P01'),[],{leaf:true,conversationId:'C-one'}),/SOURCE_UNRESOLVED/);
+});
+
 test('confirmed source correction projects current root and future parent input while preserving every historical node byte',async t=>{
  const tree=fixture(t),source='C-old/M000001/P01',wrong='合成用户喜欢咖啡。',correct='合成用户不喜欢咖啡。';
  const first=await tree.publishLeaf({conversationId:'C-old',sourceFingerprint:digest('old'),sourceComplete:true,content:{text:wrong,guide:'旧表达',entries:[{text:wrong,refs:[source]}]}});

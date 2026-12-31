@@ -2,13 +2,15 @@
 (function (root) {
   'use strict';
   const messages = {
+    'Linux 版独立显示，可拖动到桌面任意位置。': 'On Linux, drag the standalone widget anywhere on your desktop.',
+    'Linux 版请从应用菜单启动，暂不支持自动跟随。': 'On Linux, launch from the application menu. Automatic follow is unavailable.',
     '常规设置':'General settings','外观设置':'Appearance settings','气泡与显示':'Bubble & display','聊天设置':'Chat settings','交互与声音':'Interaction & sound','设置分类':'Settings categories',
     '聊天入口':'Chat entry','开启后，桌宠气泡会追加聊天入口；完整记录和记忆仍在聊天面板中管理。':'Adds a chat entry to the companion bubble. Full history and memory stay in the chat panel.',
     '控制挂件的基础运行方式和后台刷新行为。':'Controls the companion startup behavior and background refresh.',
     '聊天模型':'Chat model','模型':'Model','推理强度':'Reasoning effort','读取可用模型':'Refresh available models','保存模型设置':'Save model settings',
     '同一设备的账号共用记忆；模型选择从下一次请求生效。':'Accounts on this device share memory. Model changes apply to the next request.',
     '开启桌宠聊天页': 'Enable companion chat page',
-    '默认关闭，保留原有八页；开启后追加聊天页。': 'Off by default. Existing eight pages are preserved; enabling appends a chat page.',
+    '默认关闭，保留原有信息页；开启后追加聊天页。': 'Off by default. Existing information pages are preserved; enabling appends a chat page.',
     '打开聊天与记忆面板': 'Open chat and memory',
     'Codex 女仆 · 设置': 'Codex Maid · Settings',
     '紫晶龙女仆图标': 'Amethyst Dragon Maid icon',
@@ -40,6 +42,7 @@
     '最近一轮': 'Last turn',
     '女仆台词': 'Phrases',
     '重置预测': 'Reset forecast',
+    'IP 纯度': 'IP purity', 'IP、风险、定位与泄露检测': 'IP, risk, locations and leak checks',
     '第三方概率与 Tibo 公告信号': 'Third-party probabilities and Tibo alerts',
     '剩余额度与重置倒计时': 'Remaining limits and reset countdowns',
     '项目、上下文与 Git 状态': 'Project, context and Git status',
@@ -60,6 +63,8 @@
     '3 秒后': 'After 3 seconds', '5 秒后': 'After 5 seconds', '10 秒后': 'After 10 seconds', '30 秒后': 'After 30 seconds', '60 秒后': 'After 60 seconds',
     '她的样子': 'Appearance',
     '挂件大小': 'Companion size',
+    '气泡大小': 'Bubble size',
+    '独立调整气泡大小。靠近边缘时挂件会移入屏幕，空间不足时会暂时缩小，空间恢复后按原设置显示。': 'Resize the bubble independently. Near an edge the widget moves into view. It shrinks to fit if needed and returns to your chosen size when space allows.',
     '100% = 原版的 60%，默认更小巧': '100% is 60% of the original size, for a smaller default companion.',
     '不透明度': 'Opacity',
     '拖动即时预览，松开后保存；按 Esc 取消本次预览。': 'Drag to preview; release to save. Press Esc to cancel the preview.',
@@ -158,7 +163,7 @@
     '导入未完成。': 'Import could not be completed.', '请重新选择本地图片。': 'Select local images and try again.',
     '，': ', ', '。': '.',
   };
-  const pages = { '额度': 'Usage limits', '对话状态': 'Conversation', '账号管理': 'Accounts', '今日用量': 'Today', '本周用量': 'This week', '最近一轮': 'Last turn', '女仆台词': 'Phrases', '重置预测': 'Reset forecast' };
+  const pages = { '额度': 'Usage limits', '对话状态': 'Conversation', '账号管理': 'Accounts', '今日用量': 'Today', '本周用量': 'This week', '最近一轮': 'Last turn', '女仆台词': 'Phrases', '重置预测': 'Reset forecast', 'IP 纯度': 'IP purity' };
   for (const [name, english] of Object.entries(pages)) {
     messages['拖动调整' + name + '顺序，或按 Alt 加上下方向键'] = 'Drag to reorder ' + english.toLowerCase() + ', or press Alt + Up/Down';
     messages['显示' + name] = 'Show ' + english.toLowerCase();

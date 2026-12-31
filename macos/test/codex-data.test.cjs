@@ -60,7 +60,7 @@ test('app-server initialization reports package version and preserves read-only 
   let initialized = false;
   const server = new ReadOnlyAppServer({ codexPath: '/Applications/Codex.app/Contents/Resources/codex', spawn(file, args, options) {
     assert.equal(file, '/Applications/Codex.app/Contents/Resources/codex');
-    assert.deepEqual(args, ['app-server', '--listen', 'stdio://', '-c', 'analytics.enabled=false']);
+    assert.deepEqual(args, ['app-server', '--listen', 'stdio://', '-c', 'analytics.enabled=false', '-c', 'features.plugins=false']);
     assert.equal(Object.hasOwn(options, 'shell'), false);
     const child = new EventEmitter();
     child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => {};
@@ -579,4 +579,179 @@ test('a superseded refresh cannot release the newer app-server while its quota r
   assert.equal(transport, null);
   assert.deepEqual(killed, [1, 2]);
   source.close();
+});
+
+test('account changes and close while awaiting cleanup discard the old quota result', async () => {
+  for (const action of ['invalidate', 'close']) {
+    const cleaning = Promise.withResolvers(), stopped = Promise.withResolvers();
+    let calls = 0;
+    const server = {
+      async connect() {}, close() {},
+      async request(method) {
+        if (method === 'account/read') return { account: { type: 'chatgpt' } };
+        return { rateLimits: { primary: { usedPercent: 14 } } };
+      },
+      disconnect() {
+        if (++calls !== 2) return;
+        cleaning.resolve();
+        return stopped.promise;
+      },
+    };
+    const source = new CodexDataSource({ ...options, localReader: emptyLocal, server });
+    const read = source.read();
+    await cleaning.promise;
+    source[action]();
+    stopped.resolve();
+    const result = await read;
+    assert.equal(result.invalidated, true);
+    assert.equal(result.account, null);
+    assert.deepEqual(result.buckets, []);
+    await source.close();
+  }
+});
+
+test('Windows quota cleanup targets the owned PID before closing stdio and gates reconnect', async t => {
+  const key = Object.keys(process.env).find(name => name.toLowerCase() === 'systemroot') || 'SystemRoot';
+  const original = process.env[key];
+  process.env[key] = 'R:\\系统 目录';
+  t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  let done;
+  const calls = [];
+  const server = new ReadOnlyAppServer({ platform: 'win32', execFile(file, args, opts, callback) {
+    calls.push('tree');
+    assert.equal(file, 'R:\\系统 目录\\System32\\taskkill.exe');
+    assert.deepEqual(args, ['/PID', '777', '/T', '/F']);
+    assert.equal(opts.windowsHide, true);
+    assert.ok(opts.timeout > 0);
+    done = callback;
+  } });
+  server.child = { pid: 777, exitCode: null, signalCode: null,
+    stdin: { destroy() { calls.push('stdin'); } }, kill() { calls.push('kill'); } };
+  server.start = async () => { calls.push('reconnect'); };
+  const stopping = server.disconnect();
+  const stale = server.connect();
+  await Promise.resolve();
+  assert.deepEqual(calls, ['tree']);
+  assert.equal(server.disconnect(), stopping);
+  const reconnect = server.connect();
+  done(new Error('taskkill failed')); // Best effort: still release the immediate child.
+  await assert.rejects(stale, { code: 'INVALIDATED' });
+  await stopping;
+  await reconnect;
+  assert.deepEqual(calls, ['tree', 'stdin', 'kill', 'reconnect']);
+});
+
+test('an exited or non-Windows quota process is not sent to Windows tree termination', async () => {
+  for (const [platform, exitCode] of [['win32', 1], ['linux', null]]) {
+    let ran = false;
+    let released = false;
+    const server = new ReadOnlyAppServer({ platform, execFile() { ran = true; } });
+    server.child = { pid: 777, exitCode, stdin: { destroy() {} }, kill() { released = true; } };
+    await server.close();
+    assert.equal(ran, false);
+    assert.equal(released, true);
+  }
+});
+
+test('native quota tree: refresh, timeout and close stop only owned descendants', {
+  skip: !['win32', 'darwin', 'linux'].includes(process.platform), timeout: 60000,
+}, async t => {
+  const { spawn } = require('node:child_process');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'maid 额度 tree-'));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const fixture = path.join(temp, 'fixture.cjs');
+  await fs.writeFile(fixture, [
+    "const fs = require('node:fs');",
+    "const { spawn } = require('node:child_process');",
+    "const [mode, marker] = process.argv.slice(2);",
+    "setTimeout(() => process.exit(), 30000);",
+    "if (mode === 'leaf') {",
+    "  fs.writeFileSync(marker, String(process.pid));",
+    "  setInterval(() => { if (!fs.existsSync(marker)) process.exit(); }, 50);",
+    "  return;",
+    "}",
+    // libuv can clean up an ordinary Windows Node child on its own.
+    // Detach the leaf on Windows only so the old parent-only kill really leaks.
+    "spawn(process.execPath, [__filename, 'leaf', marker], { stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32' });",
+    "require('node:readline').createInterface({ input: process.stdin }).on('line', async line => {",
+    "  const { id, method } = JSON.parse(line);",
+    "  if (method === 'initialize') {",
+    "    while (!fs.existsSync(marker)) await new Promise(resolve => setTimeout(resolve, 20));",
+    "  }",
+    "  if (id == null) return;",
+    "  if (mode === 'early-exit' && method === 'account/rateLimits/read') process.exit(0);",
+    "  if (mode === 'timeout' && method === 'account/rateLimits/read') { fs.writeFileSync(marker + '.timeout', 'waiting'); return; }",
+    "  const result = method === 'account/read' ? { account: { type: 'chatgpt' } }",
+    "    : method === 'account/rateLimits/read' ? { rateLimits: { primary: { usedPercent: 14 } } } : {};",
+    "  process.stdout.write(JSON.stringify({ id, result }) + '\\n');",
+    "});",
+  ].join('\n'));
+  const alive = pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  };
+  const gone = async pid => {
+    for (let i = 0; i < 100 && alive(pid); i++) await delay(50);
+    assert.equal(alive(pid), false, 'fixture PID ' + pid + ' survived');
+  };
+  const unrelated = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => unrelated.kill());
+  const modes = ['parent-only', 'refresh', 'refresh', 'timeout', 'close'];
+  if (process.platform !== 'win32') modes.push('early-exit');
+  for (const [index, mode] of modes.entries()) {
+    const marker = path.join(temp, 'leaf-' + index);
+    let root;
+    const server = new ReadOnlyAppServer({
+      codexPath: process.execPath, codexHome: temp, timeoutMs: 3000,
+      spawn(_file, _args, opts) {
+        assert.equal(opts.env.CODEX_HOME, temp);
+        if (process.platform !== 'win32') assert.equal(opts.detached, true);
+        opts.env.PATH = temp;
+        const args = [fixture, mode, marker];
+        root = mode === 'early-exit'
+          ? require('../src/quota-process.cjs').spawnQuotaProcess({ file: process.execPath, args }, opts)
+          : spawn(process.execPath, args, opts);
+        return root;
+      },
+    });
+    try {
+      if (mode === 'parent-only') {
+        // Control: use the previous release sequence on the same fixture.
+        await server.connect();
+        const leaf = Number(await fs.readFile(marker, 'utf8'));
+        assert.ok(Number.isSafeInteger(leaf) && leaf > 1);
+        root.stdin.destroy();
+        root.kill();
+        await gone(root.pid);
+        await delay(250);
+        assert.equal(alive(leaf), true, 'invalid control: child vanished without tree cleanup');
+        await fs.unlink(marker);
+        await gone(leaf);
+        assert.equal(alive(unrelated.pid), true);
+        continue;
+      } else if (mode === 'early-exit') {
+        await server.connect();
+        await assert.rejects(server.request('account/rateLimits/read'), { code: 'EXIT' });
+      } else if (mode === 'close') {
+        await server.connect();
+        await server.close();
+      } else {
+        const source = new CodexDataSource({ ...options, localReader: emptyLocal, server });
+        try {
+          const result = await source.read();
+          assert.equal(result.status, mode === 'timeout' ? 'offline' : 'live');
+          if (mode === 'timeout') {
+            assert.match(result.error, /超时/);
+            assert.equal(await fs.readFile(marker + '.timeout', 'utf8'), 'waiting');
+          }
+        } finally { await source.close(); }
+      }
+      const leaf = Number(await fs.readFile(marker, 'utf8'));
+      assert.ok(Number.isSafeInteger(leaf) && leaf > 0);
+      await gone(root.pid);
+      await gone(leaf);
+      assert.equal(alive(unrelated.pid), true);
+    } finally { await server.close(); }
+  }
 });

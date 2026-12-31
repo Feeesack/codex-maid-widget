@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const i18n = require('./i18n.js');
 const { t } = i18n;
-const { readSettings, writeSettings, sanitize, widgetDimensions, constrainPosition, snapBounds, mirrorForBounds, bottomCorner, cornerPeekOffset, projectVisualBounds } = require('./settings.cjs');
+const { readSettings, writeSettings, sanitize, widgetDimensions, bubbleLayout, constrainPosition, snapBounds, mirrorForBounds, bottomCorner, cornerPeekOffset, projectVisualBounds } = require('./settings.cjs');
 const { CharacterLibrary } = require('./character-library.cjs');
 const { CodexDataSource } = require('./codex-data.cjs');
 const { CodexDesktopMonitor, buildLaunchArgs } = require('./codex-desktop.cjs');
@@ -24,7 +24,11 @@ process.env.CODEX_MAID_HOME = dataDir;
 fs.mkdirSync(dataDir,{recursive:true});
 app.setPath('userData',dataDir);
 const settingsFile = path.join(dataDir, 'settings.json');
+const linux = process.platform === 'linux' ? require('./linux-desktop.cjs') : null;
 let settings = readSettings(settingsFile);
+const stored = settings;
+if (linux) settings = linux.standalone(settings);
+let linuxWindow;
 i18n.setLocale(settings.language);
 let settingsRevision = 0;
 let accountRegistry, accountAlarm, accountStorageError = false;
@@ -41,12 +45,13 @@ function notifyAccountReset(event) {
   broadcast();
 }
 let widget, settingsWindow, chatWindow, chatService, tray, source, timer, controlServer, library, desktopMonitor, stopAuthWatch, authRefreshTimer;
-let resetForecastSource;
+let resetForecastSource, taskProgress;
+let ipPuritySource;
 let followRegistered = null, followLaunchGeneration = 0, refreshGeneration = 0;
 const followSupported = process.platform === 'win32' && app.isPackaged && !demoMode;
 let followError = '';
 let snapshot = { status: 'connecting', buckets: [], today: null, lastTurn: null };
-let quitting = false, drag = null, refreshing = null, ownsControl = false;
+let quitting = false, quotaQuitPending = false, drag = null, refreshing = null, ownsControl = false;
 let chatQuitPreparing = false, chatQuitPrepared = false;
 let widgetInputSequence = 0;
 let windowMode = null;
@@ -54,60 +59,84 @@ let widgetManuallyHidden = false;
 let lastCorner = null;
 let visualMotion = null, poseTimer = null, poseResume = null, poseEpoch = 0;
 let cornerPeekPreview = null, appearancePreview = null, appearancePreviewOrigin = null;
-function save() { writeSettings(settingsFile, settings); }
+// The last target display, in DIP. Host containment owns its own size policy.
+let desktopArea = null;
+function save() {
+  // Keep imported Windows preferences intact when using a shared profile.
+  writeSettings(settingsFile, linux ? { ...settings, followCodex: stored.followCodex,
+    stayInCodexWindow: stored.stayInCodexWindow } : settings);
+}
 function state() {
   const characters = library.list();
   const active = characters.find(item => item.id === settings.activeCharacterId && item.available) || characters.find(item => item.id === library.defaultId);
   const dock = cornerDockState();
-  return { settings, settingsRevision, snapshot, resetForecast: resetForecastSource?.snapshot() || { status: 'connecting', source: 'https://codex-reset.com/' }, demo: demoMode, version: app.getVersion(), characters, followSupported, followError: t(followError), windowContainment: windowModeState(), cornerDock: dock, visualPose: visualPoseState(dock),
+  const { scale, bubbleScale } = effectiveAppearanceSettings();
+  return { settings, settingsRevision, linuxStandalone: !!linux, bubbleLayout: bubbleLayout(scale, bubbleScale, layoutArea()), snapshot, resetForecast: resetForecastSource?.snapshot() || { status: 'connecting', source: 'https://codex-reset.com/' }, ipPurity: ipPuritySource?.snapshot() || { status: 'idle' }, demo: demoMode, version: app.getVersion(), characters, followSupported, followError: t(followError), windowContainment: windowModeState(), cornerDock: dock, visualPose: visualPoseState(dock),
     activeCharacterId: active.id, characterUrl: active.url, characterName: i18n.characterName(active), accountManagement: accountManagement() };
 }
 function broadcast() {
+  taskProgress?.sync();
   for (const win of [widget, settingsWindow, chatWindow]) if (win && !win.isDestroyed()) win.webContents.send('state', state());
 }
 function broadcastWidgetState() {
   if (widget && !widget.isDestroyed()) widget.webContents.send('state', state());
 }
 function effectivePeekSettings() {
-  return settings.peekAtCorners && cornerPeekPreview ? { ...settings, ...cornerPeekPreview } : settings;
+  const appearance = effectiveAppearanceSettings();
+  const { bubbleScale } = bubbleLayout(appearance.scale, appearance.bubbleScale, layoutArea());
+  return { ...appearance, bubbleScale, ...(settings.peekAtCorners && cornerPeekPreview) };
 }
 function effectiveAppearanceSettings() {
   return appearancePreview ? { ...settings, ...appearancePreview } : settings;
 }
-function appearanceBounds(origin, size = dimensions()) {
-  const area = screen.getDisplayMatching(origin.bounds).workArea;
+function appearanceBounds(origin) {
+  const area = origin.contained ? windowMode.getArea() : screen.getDisplayMatching(origin.bounds).workArea;
+  if (!area) return null;
+  const size = dimensions(origin.contained ? null : area);
+  // Reproject the original point on a moving host before changing size.
+  // Derive every draft from that point, never from a rounded HWND readback.
+  const bounds = origin.bounds;
+  const x = bounds.x + (origin.contained && origin.area ? area.x - origin.area.x : 0);
+  const y = bounds.y + (origin.contained && origin.area ? area.y - origin.area.y : 0);
   const position = origin.corner ? {
     x: origin.corner === 'left' ? area.x : area.x + area.width - size.width,
     y: area.y + area.height - size.height,
-  } : origin.bounds;
+  } : origin.bubbleResize ? {
+    x: origin.mirror ? x : x + bounds.width - size.width,
+    y: y + bounds.height - size.height,
+  } : { x, y };
   return { ...constrainPosition({ ...position, ...size }, area), ...size };
 }
 function captureAppearanceOrigin() {
   const contained = windowMode?.enabled === true;
   const bounds = { ...(contained ? windowMode.getBounds() : widget.getBounds()), ...dimensions() };
   const area = contained ? windowMode.getArea() : screen.getDisplayMatching(bounds).workArea;
-  return { bounds, contained, corner: area ? bottomCorner(bounds, area) : null };
+  return { bounds, area, contained, mirror: settings.mirror, corner: area ? dockCorner(bounds, area) : null };
 }
 function applyAppearanceGeometry(origin, resize = true) {
   if (!widget || widget.isDestroyed()) return;
-  widget.setOpacity(effectiveAppearanceSettings().opacity);
+  (linuxWindow || widget).setOpacity(effectiveAppearanceSettings().opacity);
   if (!resize) return;
   // Preserve a held world point while the native surface takes its new size.
   // Normal idle resize uses the first real bounds, never a previous preview.
   if (visualMotion?.visual) {
     const area = poseArea(visualMotion.visual);
     if (area) {
+      if (!windowMode?.enabled) desktopArea = area;
       const projected = projectVisualBounds({ ...visualMotion.visual, ...dimensions() }, area);
       visualMotion.offset = projected.offset;
       if (!windowMode?.moveTo(projected.bounds.x, projected.bounds.y)) widget.setBounds(projected.bounds);
     }
   } else if (windowMode?.enabled) {
-    // The containment controller already keeps a normalized host anchor and
-    // projects preferred DIP dimensions through its native child provider.
-    windowMode.refreshSize();
+    // A normalized host anchor is correct for an overall resize. A bubble
+    // resize instead keeps the companion still and updates that anchor.
+    const bounds = origin.bubbleResize && origin.area && appearanceBounds(origin);
+    if (bounds) windowMode.moveTo(bounds.x, bounds.y);
+    windowMode.refreshSize(); // also hides the surface if it cannot fit
   } else {
     const bounds = appearanceBounds(origin), current = widget.getBounds();
-    if (['x', 'y', 'width', 'height'].some(key => current[key] !== bounds[key])) widget.setBounds(bounds);
+    desktopArea = screen.getDisplayMatching(origin.bounds).workArea;
+    if (['x', 'y', 'width', 'height'].some(key => current[key] !== bounds[key])) setDesktopBounds(bounds);
   }
 }
 function clearPreviews(notify = true, restore = true) {
@@ -119,7 +148,7 @@ function clearPreviews(notify = true, restore = true) {
 }
 function previewAppearance(patch) {
   if (patch === null) { clearPreviews(); return state(); }
-  const limits = { scale: [0.6, 1.6], opacity: [0.35, 1] };
+  const limits = { scale: [0.6, 1.6], bubbleScale: [0.8, 1.4], opacity: [0.35, 1] };
   const keys = patch && typeof patch === 'object' && !Array.isArray(patch) ? Reflect.ownKeys(patch) : [];
   if (!keys.length || keys.some(key => !Object.hasOwn(limits, key) || typeof patch[key] !== 'number' ||
     !Number.isFinite(patch[key]) || patch[key] < limits[key][0] || patch[key] > limits[key][1])) {
@@ -127,6 +156,7 @@ function previewAppearance(patch) {
   }
   const before = dimensions();
   if (!appearancePreviewOrigin) appearancePreviewOrigin = captureAppearanceOrigin();
+  if (Object.hasOwn(patch, 'bubbleScale')) appearancePreviewOrigin.bubbleResize = true;
   appearancePreview = { ...appearancePreview, ...patch };
   const after = dimensions(), resized = before.width !== after.width || before.height !== after.height;
   applyAppearanceGeometry(appearancePreviewOrigin, resized);
@@ -150,29 +180,99 @@ function previewCornerPeek(patch) {
 }
 function saveDraggedPosition(position, area) {
   let saved = position;
+  const size = widgetDimensions(settings.scale, settings.bubbleScale, windowMode?.enabled ? null : area);
   if (appearancePreview) {
-    const size = widgetDimensions(settings.scale), corner = bottomCorner({ ...position, ...dimensions() }, area);
+    const preview = { ...position, ...dimensions() }, corner = dockCorner(preview, area);
     const target = corner ? { x: corner === 'left' ? area.x : area.x + area.width - size.width,
-      y: area.y + area.height - size.height } : position;
+      y: area.y + area.height - size.height } : appearancePreviewOrigin?.bubbleResize ? {
+        x: position.mirror ? position.x : position.x + preview.width - size.width,
+        y: position.y + preview.height - size.height,
+      } : position;
     saved = snapBounds({ ...target, ...size }, area);
-    if (appearancePreviewOrigin && !windowMode?.enabled) {
+    if (appearancePreviewOrigin && (!windowMode?.enabled || appearancePreviewOrigin.bubbleResize)) {
       // A real drag is user intent. Its saved-size destination supersedes the
       // original preview anchor, without recording temporary preview bounds.
       appearancePreviewOrigin.bounds = { x: saved.x, y: saved.y, ...size };
-      appearancePreviewOrigin.corner = bottomCorner(appearancePreviewOrigin.bounds, area);
+      appearancePreviewOrigin.corner = dockCorner(appearancePreviewOrigin.bounds, area);
+      appearancePreviewOrigin.mirror = saved.mirror;
+      appearancePreviewOrigin.area = area;
     }
   }
   if (!windowMode?.enabled) settings.position = { x: saved.x, y: saved.y };
-  settings.mirror = saved.mirror; save();
+  settings.mirror = mirrorForBounds({ ...saved, ...size }, area, settings);
+  save();
 }
-function dimensions() { return widgetDimensions(effectiveAppearanceSettings().scale); }
+function layoutArea() { return windowMode?.enabled ? null : desktopArea; }
+function dimensions(area = layoutArea()) {
+  const { scale, bubbleScale } = effectiveAppearanceSettings();
+  return widgetDimensions(scale, bubbleScale, area);
+}
+function dockCorner(bounds, area, mirror = settings.mirror) {
+  const corner = bottomCorner(bounds, area);
+  // An exact-width fit touches both edges. Keep the side for the next
+  // display change or preview, including when the character is mirrored.
+  return corner && bounds.width === area.width && mirror ? 'left' : corner;
+}
+function savedDesktopBounds(preferences) {
+  const { position, scale, bubbleScale } = preferences;
+  // A saved origin can be on a narrow display while most of the
+  // unconstrained rectangle would overlap its larger neighbour.
+  const display = position ? screen.getDisplayNearestPoint?.(position) ||
+    screen.getDisplayMatching({ ...position, ...widgetDimensions(scale, bubbleScale) }) : screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const size = widgetDimensions(scale, bubbleScale, area);
+  const point = position || { x: area.x + area.width - size.width, y: area.y + area.height - size.height };
+  return { area, bounds: { ...constrainPosition({ ...point, ...size }, area), ...size } };
+}
+function setDesktopBounds(bounds) {
+  widget.setBounds(bounds);
+  if (process.platform !== 'win32' || !desktopArea || drag?.moved || visualMotion) return;
+  // Windows encloses both the physical and DIP rectangles. At 125%
+  // even a position change can add a second DIP. A constrained desktop
+  // needs room for that rounding. Ordinary drags keep the preferred size.
+  const { scale, bubbleScale } = effectiveAppearanceSettings();
+  const preferred = widgetDimensions(scale, bubbleScale);
+  const tight = preferred.width >= desktopArea.width || preferred.height >= desktopArea.height;
+  const maxWidth = tight ? Math.min(desktopArea.width, bounds.width + 1) : desktopArea.width;
+  const maxHeight = tight ? Math.min(desktopArea.height, bounds.height + 1) : desktopArea.height;
+  // Recheck after moving or resizing. Start fresh on every placement.
+  const request = { ...bounds };
+  for (let pass = 0; pass < 3; pass++) {
+    const actual = widget.getBounds();
+    const point = constrainPosition(actual, desktopArea);
+    const extraX = Math.max(0, actual.width - maxWidth);
+    const extraY = Math.max(0, actual.height - maxHeight);
+    if (!extraX && !extraY && point.x === actual.x && point.y === actual.y) break;
+    if (extraX) request.width = Math.max(1, request.width - extraX);
+    else request.x += point.x - actual.x;
+    if (extraY) request.height = Math.max(1, request.height - extraY);
+    else request.y += point.y - actual.y;
+    widget.setBounds({ ...request });
+  }
+}
+function refitDesktop() {
+  if (quitting || !widget || widget.isDestroyed() || windowMode?.enabled) return;
+  const bounds = { ...widget.getBounds(), ...dimensions() };
+  const area = screen.getDisplayMatching(bounds).workArea;
+  const corner = desktopArea && dockCorner(bounds, desktopArea);
+  desktopArea = area;
+  if (visualMotion?.visual) {
+    applyVisualPose(visualMotion.visual, visualMotion.phase, area);
+    return;
+  }
+  // Changing the work area is not a drag. Keep a docked corner or the
+  // companion's bottom anchor, without overwriting saved preferences.
+  const target = appearanceBounds({ bounds, corner, mirror: settings.mirror, bubbleResize: true });
+  setDesktopBounds(target);
+  syncMirror(); broadcast();
+}
 function cornerDockState() {
   if (!widget || widget.isDestroyed()) return { corner: null, peeking: false };
   const contained = windowMode?.enabled;
   const bounds = { ...(contained ? windowMode.getBounds() : widget.getBounds()), ...dimensions() };
   const area = contained ? windowMode.getArea() : screen.getDisplayMatching(bounds).workArea;
   // Minimize keeps the native child composed; retain its parked appearance.
-  const corner = area ? bottomCorner(bounds, area) : contained ? lastCorner : null;
+  const corner = area ? dockCorner(bounds, area) : contained ? lastCorner : null;
   lastCorner = corner;
   return { corner, peeking: !!corner && settings.peekAtCorners && !drag?.moved && !visualMotion };
 }
@@ -188,10 +288,11 @@ function poseArea(visual) {
 }
 function applyVisualPose(visual, phase, area = poseArea(visual)) {
   if (!area) return false;
+  if (!windowMode?.enabled) desktopArea = area;
   const projected = projectVisualBounds({ ...visual, ...dimensions() }, area);
   // Native position + visual remainder always equals the pointer's world point.
   visualMotion = { visual: { ...visual }, offset: projected.offset, phase };
-  setWidgetPosition(projected.bounds.x, projected.bounds.y);
+  setWidgetPosition(projected.bounds.x, projected.bounds.y, area);
   broadcast();
   return true;
 }
@@ -212,7 +313,7 @@ function settleVisualPose(from, canonical, area) {
   const epoch = poseEpoch, size = dimensions(), started = Date.now();
   const anchor = { x: area.width > size.width ? (canonical.x - area.x) / (area.width - size.width) : 1,
     y: area.height > size.height ? (canonical.y - area.y) / (area.height - size.height) : 1 };
-  const offset = cornerPeekOffset(settings.peekAtCorners ? bottomCorner({ ...canonical, ...size }, area) : null, size, effectivePeekSettings());
+  const offset = cornerPeekOffset(settings.peekAtCorners ? dockCorner({ ...canonical, ...size }, area) : null, size, effectivePeekSettings());
   const target = { x: canonical.x + offset.x, y: canonical.y + offset.y };
   if (Math.hypot(target.x - from.x, target.y - from.y) < 0.01) {
     visualMotion = null; setWidgetPosition(canonical.x, canonical.y); broadcast(); return;
@@ -225,7 +326,7 @@ function settleVisualPose(from, canonical, area) {
     const size = dimensions();
     const position = { x: Math.round(liveArea.x + anchor.x * (liveArea.width - size.width)),
       y: Math.round(liveArea.y + anchor.y * (liveArea.height - size.height)) };
-    const inset = cornerPeekOffset(settings.peekAtCorners ? bottomCorner({ ...position, ...size }, liveArea) : null, size, effectivePeekSettings());
+    const inset = cornerPeekOffset(settings.peekAtCorners ? dockCorner({ ...position, ...size }, liveArea) : null, size, effectivePeekSettings());
     const goal = { x: position.x + inset.x, y: position.y + inset.y };
     const start = { x: from.x + liveArea.x - area.x, y: from.y + liveArea.y - area.y };
     const progress = Math.min(1, Math.max(0, (Date.now() - started) / 180)), eased = 1 - (1 - progress) ** 3;
@@ -248,7 +349,7 @@ function syncMirror() {
   const bounds = { ...(contained ? windowMode.getBounds() : widget.getBounds()), ...dimensions() };
   const area = contained ? windowMode.getArea() : screen.getDisplayMatching(bounds).workArea;
   if (!area) return false;
-  const mirror = mirrorForBounds(bounds, area);
+  const mirror = mirrorForBounds(bounds, area, settings);
   if (settings.mirror === mirror) return false;
   settings.mirror = mirror;
   return true;
@@ -260,32 +361,54 @@ function windowModeState() {
 function syncWindowMode() {
   if (!windowMode) {
     const { CodexWindowMode } = require('./window-mode.cjs');
-    windowMode = new CodexWindowMode({ widget, screen, getSize: dimensions, onStatus: windowModeChanged, onRecreate: rebuildWidget,
+    windowMode = new CodexWindowMode({ widget, screen, getSize: dimensions, setDesktopBounds, onStatus: windowModeChanged, onRecreate: rebuildWidget,
       // A cross-process WS_CHILD can leave Chromium's caret visible while the
       // Codex host keeps the real keyboard focus. Follow with a contained
       // top-level widget so Windows routes input to its own renderer.
       allowNativeChild: false });
     if (widgetManuallyHidden) windowMode.hide();
   }
-  windowMode?.configure(settings.stayInCodexWindow, { position: settings.position, alwaysOnTop: settings.alwaysOnTop });
+  let position = settings.position;
+  const detaching = windowMode.enabled && !settings.stayInCodexWindow;
+  if (detaching) {
+    // The host can be on a different display. An asynchronous detach must
+    // restore the desktop size and position, never the host's work area.
+    const { area, bounds } = savedDesktopBounds(settings);
+    desktopArea = area;
+    position = { x: bounds.x, y: bounds.y };
+  }
+  windowMode.configure(settings.stayInCodexWindow, { position, alwaysOnTop: settings.alwaysOnTop });
+  return detaching;
 }
-function setWidgetPosition(x, y) {
+function setWidgetPosition(x, y, area) {
   // Position-only native updates can accumulate size rounding at fractional DPI.
   // Always use the preferred DIP size, never a previously rounded window size.
-  if (!windowMode?.moveTo(x, y)) widget.setBounds({ x, y, ...dimensions() });
-  if (syncMirror()) broadcast();
+  if (windowMode?.moveTo(x, y)) {
+    if (syncMirror()) broadcast();
+    return;
+  }
+  const previous = dimensions();
+  // On release keep the display selected by the last pointer move. A
+  // larger rectangle from the previous screen can overlap both displays.
+  const target = drag?.moved ? screen.getDisplayNearestPoint?.(drag.lastCursor)?.workArea : desktopArea;
+  desktopArea = area || target || screen.getDisplayMatching({ x, y, ...previous }).workArea;
+  const size = dimensions();
+  setDesktopBounds({ x, y, ...size });
+  if (syncMirror() || size.width !== previous.width || size.height !== previous.height) broadcast();
 }
 function applyWindowSettings() {
-  widget.setOpacity(effectiveAppearanceSettings().opacity);
-  widget.setIgnoreMouseEvents(settings.clickThrough, { forward: true });
-  syncWindowMode();
+  if (linux && linuxWindow?.win !== widget) linuxWindow = linux.linuxSurface(widget);
+  (linuxWindow || widget).setOpacity(effectiveAppearanceSettings().opacity);
+  if (linuxWindow) linuxWindow.setClickThrough(settings.clickThrough);
+  else widget.setIgnoreMouseEvents(settings.clickThrough, { forward: true });
+  const detaching = syncWindowMode();
   if (windowMode?.enabled) windowMode.refreshSize();
-  else {
+  else if (!detaching) {
     const old = widget.getBounds();
+    desktopArea = screen.getDisplayMatching(old).workArea;
     const size = dimensions();
-    const area = screen.getDisplayMatching(old).workArea;
-    const p = constrainPosition({ ...old, ...size }, area);
-    widget.setBounds({ ...p, ...size });
+    const p = constrainPosition({ ...old, ...size }, desktopArea);
+    setDesktopBounds({ ...p, ...size });
   }
   syncMirror();
   syncDesktopFollow();
@@ -369,17 +492,33 @@ function syncDesktopFollow() {
   }
 }
 function updateSettings(patch) {
-  const appearanceOrigin = clearPreviews(false, false);
+  let appearanceOrigin = clearPreviews(false, false);
   cancelPose(true);
   if (drag?.poseMode) drag = null;
   // File paths and window positions are only set by trusted native actions.
-  const { characterPath, activeCharacterId, position, ...safe } = patch || {};
+  const { characterPath, activeCharacterId, position, desktopMirror, ...safe } = patch || {};
   const previous = settings, previousRevision = settingsRevision;
-  settings = sanitize({ ...settings, ...safe });
-  if (appearanceOrigin && !appearanceOrigin.contained && !settings.stayInCodexWindow && Object.hasOwn(safe, 'scale')) {
-    const bounds = appearanceBounds(appearanceOrigin, widgetDimensions(settings.scale));
+  const next = sanitize({ ...settings, ...safe });
+  const bubbleChanged = next.bubbleScale !== previous.bubbleScale;
+  if (previous.stayInCodexWindow && !next.stayInCodexWindow) next.mirror = previous.desktopMirror ?? previous.mirror;
+  if (bubbleChanged) {
+    // A keyboard step or settings IPC can commit without any preview.
+    appearanceOrigin ??= captureAppearanceOrigin();
+    appearanceOrigin.bubbleResize = true;
+  }
+  settings = linux ? linux.standalone(next) : next;
+  if (appearanceOrigin && !appearanceOrigin.contained && (bubbleChanged || Object.hasOwn(safe, 'scale'))) {
+    const bounds = appearanceBounds(appearanceOrigin);
     settings.position = { x: bounds.x, y: bounds.y };
-    settings.mirror = mirrorForBounds(bounds, screen.getDisplayMatching(bounds).workArea);
+    settings.mirror = mirrorForBounds(bounds, screen.getDisplayMatching(bounds).workArea, settings);
+  } else if (bubbleChanged && appearanceOrigin.contained) {
+    // An unset desktop position originally meant the primary bottom right.
+    // The wider bubble can straddle the midpoint, so the rectangle alone
+    // cannot tell which side the companion occupied before following.
+    const { area, bounds } = savedDesktopBounds(previous);
+    const mirror = previous.desktopMirror ?? mirrorForBounds(bounds, area, previous);
+    const restored = appearanceBounds({ bounds, corner: dockCorner(bounds, area, mirror), mirror, bubbleResize: true });
+    settings.position = { x: restored.x, y: restored.y };
   }
   settingsRevision++;
   try { save(); }
@@ -390,16 +529,49 @@ function updateSettings(patch) {
   }
   i18n.setLocale(settings.language);
   if (appearanceOrigin) applyAppearanceGeometry(appearanceOrigin);
-  applyWindowSettings(); schedule(); resetForecastSource?.setEnabled(!settings.bubbleHiddenPages?.includes('resetForecast')); broadcast();
+  applyWindowSettings(); schedule(); resetForecastSource?.setEnabled(!settings.bubbleHiddenPages?.includes('resetForecast')); ipPuritySource?.setEnabled(!settings.bubbleHiddenPages?.includes('ipPurity')); broadcast();
   return state();
+}
+// Session-only opt-in. A renderer, settings file or local control action cannot enable it.
+function setTaskProgress(enabled) {
+  if (demoMode || quitting || enabled === !!taskProgress) return;
+  if (enabled) {
+    taskProgress = require('./task-progress.cjs').attach({
+      chat: () => chatService, shortcut: globalShortcut, disable: () => setTaskProgress(false),
+      hostGeneration: () => windowMode?.enabled ? windowMode.bindingRevision : null,
+      widget: () => !quitting && settings.showBubble && !widgetManuallyHidden &&
+        widget && !widget.isDestroyed() && widget.isVisible() && !widget.isMinimized() &&
+        (!windowMode?.enabled || windowMode.getState().visible) ? widget : null,
+    });
+  } else {
+    taskProgress.close(); taskProgress = null;
+  }
+  updateTray();
 }
 function updateTray() {
   i18n.register?.({'桌宠聊天':'Companion chat'});
   if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.setTitle(t('Codex 女仆 · 设置'));
+  const progressItems = () => demoMode ? [] : [{
+    label: t(!taskProgress ? '本次显示桌宠聊天进度' : taskProgress.registered
+      ? '桌宠聊天进度 · Ctrl+Alt+J 关闭' : '桌宠聊天进度（快捷键被占用）'),
+    type: 'checkbox', checked: !!taskProgress, click: item => setTaskProgress(item.checked),
+  }];
+  if (linux && settingsWindow && !settingsWindow.isDestroyed()) {
+    // GNOME may have no tray host. The settings menu and a second launch
+    // remain usable even if all global shortcuts belong to other apps.
+    settingsWindow.setMenu(Menu.buildFromTemplate([{ label: 'Codex Maid Widget', submenu: [
+      { label: t('显示女仆 · Ctrl+Alt+M'), click: show },
+      ...progressItems(),
+      { label: t('重置位置'), click: resetPosition },
+      { type: 'separator' },
+      { label: t('退出'), accelerator: 'Ctrl+Q', click: () => app.quit() },
+    ] }]));
+  }
   if (!tray) return;
   tray.setToolTip(t('Codex 女仆 · 额度与陪伴'));
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: t('显示女仆 · Ctrl+Alt+M'), click: show },
+    ...progressItems(),
     { label: t('刷新额度'), click: () => refresh() },
     { label: t('桌宠聊天'), click: openChatManager },
     { label: t('切换形象'), submenu: characterMenuItems() },
@@ -407,7 +579,7 @@ function updateTray() {
     { type: 'separator' },
     { label: t('鼠标穿透 · Ctrl+Alt+Shift+M'), type: 'checkbox', checked: settings.clickThrough, click: i => updateSettings({ clickThrough: i.checked }) },
     { label: t('始终置顶'), type: 'checkbox', checked: settings.alwaysOnTop, click: i => updateSettings({ alwaysOnTop: i.checked }) },
-    { label: t('仅在 Codex 窗口内显示'), type: 'checkbox', checked: settings.stayInCodexWindow, click: i => updateSettings({ stayInCodexWindow: i.checked }) },
+    ...(linux ? [] : [{ label: t('仅在 Codex 窗口内显示'), type: 'checkbox', checked: settings.stayInCodexWindow, click: i => updateSettings({ stayInCodexWindow: i.checked }) }]),
     { label: t('重置位置'), click: resetPosition },
     { label: t('隐藏挂件'), click: hide },
     { type: 'separator' },
@@ -470,12 +642,12 @@ function resetPosition() {
     if (area) windowMode.moveTo(area.x + area.width - size.width, area.y + area.height - size.height);
     settings.mirror = false; save(); show(); return;
   }
-  const area = screen.getPrimaryDisplay().workArea;
-  const size = dimensions();
-  settings.position = { x: area.x + area.width - size.width, y: area.y + area.height - size.height };
+  const { area, bounds } = savedDesktopBounds({ ...effectiveAppearanceSettings(), position: null });
+  desktopArea = area;
   settings.mirror = false;
-  widget.setBounds({ ...settings.position, ...size });
-  save(); show();
+  setDesktopBounds(bounds);
+  saveDraggedPosition({ x: bounds.x, y: bounds.y, mirror: false }, area);
+  show();
 }
 async function refresh() {
   if (refreshing) return refreshing;
@@ -503,6 +675,7 @@ async function refresh() {
       snapshot = next.error && !next.clearPrevious && !next.accountChanged && !next.buckets?.length && snapshot.buckets?.length
         ? { ...next, buckets: snapshot.buckets, updatedAt: snapshot.updatedAt, stale: true }
         : next;
+      if (next.accountChanged) taskProgress?.clear();
       chatService?.notifyQuotaChange?.();
     }
     catch { if (generation !== refreshGeneration || quitting) return snapshot; snapshot = { ...snapshot, status: 'offline', account:null, buckets:[], stale:false, error: '暂时无法读取 Codex，请稍后刷新。' }; }
@@ -513,6 +686,7 @@ async function refresh() {
   return task;
 }
 function authChanged() {
+  taskProgress?.clear();
   refreshGeneration++; source?.invalidate(); refreshing = null;
   // Device token totals survive account switches; only account-specific data is cleared.
   snapshot = { ...snapshot, account:null, buckets:[], stale:false, status:'connecting', accountChanged:true, error:null };
@@ -524,10 +698,11 @@ function openSettings() {
   if (settingsWindow && !settingsWindow.isDestroyed()) { settingsWindow.show(); settingsWindow.focus(); return; }
   const created = new BrowserWindow({ width: 550, height: 760, minWidth: 470, minHeight: 520,
     icon: windowIcon,
-    title: t('Codex 女仆 · 设置'), backgroundColor: '#f5faf8', autoHideMenuBar: true,
+    title: t('Codex 女仆 · 设置'), backgroundColor: '#f5faf8', autoHideMenuBar: !linux,
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   settingsWindow = created;
   secureWindow(created);
+  if (linux) updateTray();
   const release = () => {
     if (settingsWindow !== created) return;
     settingsWindow = null;
@@ -540,8 +715,12 @@ function openSettings() {
 function companionChat() {
   i18n.register(require('./i18n-chat.js'));
   if (!chatService) {
-    chatService = new (require('./chat-service.cjs').ChatService)({ dataDir, autoConnect: true, getSettings: () => settings, updateSettings: patch => updateSettings(patch) });
+    chatService = new (require('./chat-service.cjs').ChatService)({
+      dataDir, autoConnect: true, getSettings: () => settings, updateSettings: patch => updateSettings(patch),
+      getTaskProgress: () => taskProgress,
+    });
     chatService.on('state', value => {
+      taskProgress?.sync();
       for (const win of [widget, chatWindow]) if (win && !win.isDestroyed()) win.webContents.send('chat-state', value);
     });
   }
@@ -564,6 +743,8 @@ function rebuildWidget() {
   if (widget && !widget.isDestroyed()) widget.destroy();
 }
 async function createWidget() {
+  const { area, bounds } = savedDesktopBounds(settings);
+  desktopArea = area;
   const created = new BrowserWindow({ ...dimensions(), frame: false, transparent: true, resizable: false,
     icon: windowIcon, hasShadow: false, skipTaskbar: true, show: false, backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false } });
@@ -578,9 +759,7 @@ async function createWidget() {
     windowMode?.close(); windowMode = null; drag = null;
     void createWidget().catch(() => { if (!quitting) app.quit(); });
   });
-  const area = screen.getPrimaryDisplay().workArea;
-  const position = settings.position || { x: area.x + area.width - dimensions().width, y: area.y + area.height - dimensions().height };
-  setWidgetPosition(position.x, position.y); applyWindowSettings(); save();
+  setWidgetPosition(bounds.x, bounds.y, area); applyWindowSettings(); save();
   try { await created.loadFile(path.join(__dirname, 'index.html')); }
   catch (error) { if (!created.isDestroyed() || quitting) throw error; }
   if (widget === created && !created.isDestroyed()) {
@@ -621,7 +800,8 @@ function passiveConversationServices() {
     const logRoots = process.platform === 'darwin' ? [path.join(os.homedir(), 'Library', 'Logs', 'com.openai.codex')]
       : [path.join(local, 'Codex', 'Logs'), path.join(local, 'Packages', 'OpenAI.Codex_2p2nqsd0c76g0', 'LocalCache', 'Local', 'Codex', 'Logs')];
     let fallbackInventory, fallbackObservedAt = 0;
-    const detector = new ActiveConversationDetector({ logRoots, getProcesses: async () => {
+    const detector = linux ? { resolve: async () => ({ status: 'unavailable' }) }
+      : new ActiveConversationDetector({ logRoots, getProcesses: async () => {
       let inventory = readDesktopObservation({ dataDir, executable: process.execPath, version: app.getVersion() });
       if (!inventory.known) {
         if (!fallbackInventory?.known || Date.now() - fallbackObservedAt < 0 || Date.now() - fallbackObservedAt > 1500) {
@@ -659,6 +839,11 @@ function setupIpc() {
     } catch (error) { return localizedError(error); }
   });
   handle('state', () => state());
+  if (!demoMode) handle('task-progress-current', (event, ...args) => {
+    if (args.length || event.sender !== widget?.webContents || !event.senderFrame ||
+        event.senderFrame !== event.sender.mainFrame || quitting || chatQuitPreparing) return null;
+    return taskProgress?.current(event.sender) ?? null;
+  });
   handle('widget-input-active', async (event, active, source) => {
     if (event.sender !== widget?.webContents || event.senderFrame !== event.sender.mainFrame ||
         typeof active !== 'boolean' || !['pointer', 'focus', 'blur'].includes(source)) throw new Error(t('无效窗口'));
@@ -724,6 +909,8 @@ function setupIpc() {
   chatHandle('chat-dream', () => companionChat().activeDream());
   handle('refresh', () => refresh());
   handle('refresh-reset-forecast', () => resetForecastSource?.refresh());
+  handle('refresh-ip-purity', () => ipPuritySource?.refresh());
+  handle('open-ip-purity-source', () => require('electron').shell.openExternal('https://ippure.com/'));
   handle('open-reset-source', () => require('electron').shell.openExternal('https://codex-reset.com/'));
   handle('list-conversations', () => passiveConversationServices().target.list());
   handle('select-conversation', async (_event, id) => {
@@ -785,7 +972,7 @@ function setupIpc() {
     const cursor = screen.getCursorScreenPoint();
     drag = { cursor, lastCursor: { ...cursor }, area: poseArea(visual), origin: [bounds.x, bounds.y], visualOrigin: visual, visual,
       poseMode: settings.peekAtCorners || !!visualMotion, moved: false };
-    widget.setIgnoreMouseEvents(false);
+    if (!linux) widget.setIgnoreMouseEvents(false);
   });
   ipcMain.on('drag-move', event => {
     if (event.sender !== widget.webContents || !drag) return;
@@ -798,6 +985,7 @@ function setupIpc() {
       drag.lastCursor = { ...cursor };
       return;
     }
+    drag.lastCursor = cursor;
     setWidgetPosition(drag.origin[0] + cursor.x - drag.cursor.x, drag.origin[1] + cursor.y - drag.cursor.y);
     if (firstMove) broadcast();
   });
@@ -809,20 +997,27 @@ function setupIpc() {
     if (ended.poseMode) {
       const area = poseArea(ended.visual);
       if (!area) { cancelPose(true); broadcast(); return; }
+      if (!windowMode?.enabled) desktopArea = area;
       const p = snapBounds({ ...ended.visual, ...dimensions() }, area);
       saveDraggedPosition(p, area);
       settleVisualPose(ended.visual, p, area);
       return;
     }
     const bounds = { ...(windowMode?.enabled ? windowMode.getBounds() : widget.getBounds()), ...dimensions() };
-    const area = windowMode?.enabled ? windowMode.getArea() : screen.getDisplayMatching(bounds).workArea;
+    const area = windowMode?.enabled ? windowMode.getArea() :
+      (ended.moved && desktopArea) || screen.getDisplayMatching(bounds).workArea;
     if (!area) return;
-    const p = snapBounds(bounds, area);
+    if (!windowMode?.enabled) desktopArea = area;
+    const p = snapBounds({ ...bounds, ...dimensions() }, area);
     saveDraggedPosition(p, area);
     setWidgetPosition(p.x, p.y); broadcast();
   });
-  ipcMain.on('pointer-region', (event, inside) => {
-    if (event.sender === widget.webContents && !settings.clickThrough && !drag) widget.setIgnoreMouseEvents(!inside, { forward: true });
+  if (linux) ipcMain.on('linux-shape', (event, rects) => {
+    if (event.sender === widget?.webContents && event.senderFrame === widget.webContents.mainFrame) linuxWindow?.shape(rects);
+  });
+  else ipcMain.on('pointer-region', (event, inside) => {
+    if (event.sender !== widget.webContents || settings.clickThrough || drag) return;
+    widget.setIgnoreMouseEvents(!inside, { forward: true });
   });
 }
 async function startControl() {
@@ -840,7 +1035,7 @@ async function startControl() {
     if (req.headers.origin || req.headers.authorization !== `Bearer ${token}`) { reply(403, '{"error":"Forbidden"}'); return; }
     if (req.method === 'GET' && req.url === '/status') {
       const character = state();
-      reply(200, JSON.stringify({ ...snapshot, resetForecast: resetForecastSource?.snapshot(), visible: widget.isVisible(), demo: demoMode, version: app.getVersion(), activeCharacterId: character.activeCharacterId, characterName: character.characterName, characterCount: character.characters.length, followCodex:settings.followCodex, followSupported, followError, stayInCodexWindow:settings.stayInCodexWindow, windowContainment:windowModeState() })); return;
+      reply(200, JSON.stringify({ ...snapshot, resetForecast: resetForecastSource?.snapshot(), ipPurity: ipPuritySource?.publicStatus(), visible: widget.isVisible(), demo: demoMode, version: app.getVersion(), activeCharacterId: character.activeCharacterId, characterName: character.characterName, characterCount: character.characters.length, followCodex:settings.followCodex, followSupported, followError, stayInCodexWindow:settings.stayInCodexWindow, windowContainment:windowModeState() })); return;
     }
     if (req.method !== 'POST' || req.url !== '/action') { reply(404, '{}'); return; }
     let body = '';
@@ -855,8 +1050,15 @@ async function startControl() {
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => widget && show());
+  app.on('second-instance', (_event, argv) => {
+    if (!widget) return;
+    show();
+    if (linux && (settings.clickThrough || argv.includes('--settings'))) openSettings();
+  });
   app.whenReady().then(async () => {
+    if (linux) require('electron').session.defaultSession.registerPreloadScript({
+      type: 'frame', filePath: path.join(__dirname, 'linux-preload.cjs'),
+    });
     library = new CharacterLibrary({ dataDir, assetRoot: path.join(root,'assets'), validateImage: file => {
       if (/\.(gif|webp)$/i.test(file)) return; // Decoded by validateBrowserImage before import/migration.
       const decoded = nativeImage.createFromPath(file);
@@ -880,6 +1082,10 @@ else {
     resetForecastSource = new (require('./reset-forecast.cjs').ResetForecast)({
       file: path.join(dataDir, 'reset-forecast-cache.json'), version: app.getVersion(), demo: demoMode,
       fetch: (url, options) => net.fetch(url, options), onChange: () => { if (!quitting) broadcast(); } });
+    ipPuritySource = new (require('./ip-purity.cjs').IpPurity)({ demo: demoMode,
+      reader: new (require('./ip-purity-reader.cjs').IpPurityReader)({ BrowserWindow, session: require('electron').session }),
+      onChange: () => { if (!quitting) broadcast(); } });
+    ipPuritySource.setEnabled(!settings.bubbleHiddenPages?.includes('ipPurity'));
     setupIpc(); await createWidget();
     if (settings.characterPath && fs.existsSync(settings.characterPath)) {
       try {
@@ -893,18 +1099,31 @@ else {
     // On Windows the ICO path lets Electron request an actual DPI-sized HICON.
     // A composed PNG NativeImage uses its 1x bitmap in this Electron version,
     // which Windows then enlarges and blurs on high-DPI displays.
-    tray = new Tray(process.platform === 'win32' ? path.join(root, 'assets', 'app-icon.ico') : path.join(root, 'assets', 'icons', 'tray-32.png'));
-    tray.setToolTip(t('Codex 女仆 · 额度与陪伴')); tray.on('click', show); updateTray();
+    try {
+      tray = new Tray(process.platform === 'win32' ? path.join(root, 'assets', 'app-icon.ico') : path.join(root, 'assets', 'icons', 'tray-32.png'));
+      tray.on('click', show); updateTray();
+    } catch (error) {
+      if (!linux) throw error;
+      tray?.destroy(); tray = null;
+    }
+    screen.on('display-metrics-changed', refitDesktop);
+    screen.on('display-added', refitDesktop);
     screen.on('display-removed', () => resetPosition());
     globalShortcut.register('Control+Alt+M', () => widget.isVisible() ? hide() : show());
     globalShortcut.register('Control+Alt+Q', () => action('bounce'));
     globalShortcut.register('Control+Alt+Shift+M', () => updateSettings({ clickThrough: !settings.clickThrough }));
     await startControl(); show(); schedule(); refresh(); accountAlarm?.start();
+    if (linux && process.argv.includes('--settings')) openSettings();
     resetForecastSource.setEnabled(!settings.bubbleHiddenPages?.includes('resetForecast'));
   }).catch(error => { dialog.showErrorBox(t('Codex 女仆启动失败'), t(error.message)); app.quit(); });
 }
 app.on('window-all-closed', () => {});
+app.on('will-quit', () => taskProgress?.close());
 app.on('before-quit', event => {
+  if (quitting) {
+    if (quotaQuitPending) event.preventDefault();
+    return;
+  }
   if (chatService?.hasPendingDrafts()) {
     const response = dialog.showMessageBoxSync(chatWindow && !chatWindow.isDestroyed() ? chatWindow : widget, {
       type: 'warning', message: t('有未发送的消息或未保存的编辑。'),
@@ -927,9 +1146,22 @@ app.on('before-quit', event => {
     });
     return;
   }
-  try { chatService?.close(); } catch { event.preventDefault(); return; }
+  try { chatService?.close(); } catch {
+    event.preventDefault();
+    dialog.showErrorBox(t('聊天退出核对未完成'), t('聊天恢复信息保存失败。请检查项目目录的可写权限和可用空间，然后重试退出。'));
+    return;
+  }
   cancelPose(true);
   accountAlarm?.close();
-  quitting = true; resetForecastSource?.close(); clearInterval(timer); clearTimeout(authRefreshTimer); windowMode?.close(); stopAuthWatch?.(); desktopMonitor?.stop(); globalShortcut.unregisterAll(); source?.close(); controlServer?.close();
+  quitting = true; ipPuritySource?.close(); resetForecastSource?.close(); clearInterval(timer); clearTimeout(authRefreshTimer); windowMode?.close(); stopAuthWatch?.(); desktopMonitor?.stop(); globalShortcut.unregisterAll();
+  const quotaCleanup = source?.close();
+  controlServer?.close();
   if (ownsControl) try { fs.unlinkSync(path.join(dataDir, 'control.json')); } catch {}
+  if (quotaCleanup) {
+    // Keep the app alive while its bounded Windows tree cleanup finishes.
+    event.preventDefault();
+    quotaQuitPending = true;
+    const resumeQuit = () => { quotaQuitPending = false; app.quit(); };
+    quotaCleanup.then(resumeQuit, resumeQuit);
+  }
 });

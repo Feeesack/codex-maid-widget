@@ -38,13 +38,13 @@ function response(data = fixture(), { status = 200, headers = {}, body } = {}) {
 }
 // Every runtime dependency is injected here. The production module cannot reach
 // the host's real data directories, environment, timers or network from tests.
-function harness(variant, { fetch: request = async () => response(), io = memoryIo().io, file, demo = false, version = '0.4.1',
+function harness(variant, { fetch: request = async () => response(), io = memoryIo().io, file, pathApi = path, demo = false, version = '0.4.1',
   announcementReader = { deadlineFor: async () => null } } = {}) {
   let time = EPOCH, timerId = 0;
   const timers = new Map(), network = [], changes = [], announcementCalls = [], announcementSignals = [];
   const context = { module: { exports: {} }, Buffer, URL, AbortController,
     process: { env: Object.freeze({}) },
-    require(name) { if (name === 'node:fs') return io; if (name === 'node:path') return path; throw new Error('Unexpected dependency: ' + name); },
+    require(name) { if (name === 'node:fs') return io; if (name === 'node:path') return pathApi; throw new Error('Unexpected dependency: ' + name); },
     setTimeout(callback, delay) { const id = { value: ++timerId, unref() {} }; timers.set(id, { callback, at: time + delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
@@ -566,7 +566,7 @@ for (const variant of ['..', '../macos']) {
   test(`${variant}: custom non-default Windows drive cache is resolved solely from the injected path`, async () => {
     const file = path.win32.join('Z:\\', '自定义数据 user', 'Maid Profile', 'reset.json');
     const memory = memoryIo();
-    const env = harness(variant, { io: memory.io, file });
+    const env = harness(variant, { io: memory.io, file, pathApi: path.win32 });
     assert.equal((await start(env)).status, 'live'); env.client.close();
     assert.equal(memory.files.has(file), true);
     const paths = memory.calls.flatMap(call => call.slice(1).filter(item => typeof item === 'string'));

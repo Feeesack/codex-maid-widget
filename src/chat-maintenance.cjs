@@ -7,6 +7,9 @@ const STAGES = Object.freeze(['archive', 'memory', 'tree', 'handoff', 'validate'
 // automation remains disabled until the conformance matrix has been verified.
 // Conservative UTF-8 upper-bound accounting includes JSON/schema wrapping and
 // recursive carry. These finite limits accommodate the 1 MiB fallback source.
+// activeMs remains part of legacy MaintenanceTask records. Production
+// ChatGeneration uses timePolicy=until-stopped and only measures elapsed time;
+// calls/input/output remain finite and are still enforced before dispatch.
 const DEFAULT_BUDGET = Object.freeze({ calls: 96, input: 3000000, output: LIMITS.node * 32, activeMs: 900000, queue: 8 });
 function limitsValid(value) { return value && Object.keys(DEFAULT_BUDGET).every(k => Number.isSafeInteger(value[k]) && value[k] > 0); }
 function safeId(id) { if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error('CHAT_TASK_ID_INVALID'); return id; }

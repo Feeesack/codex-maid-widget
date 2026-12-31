@@ -45,6 +45,32 @@ async function fixture(t, folder) {
 }
 
 for (const folder of ['src','macos/src']) {
+  test(folder+': legacy retry is bound to the unchanged foreground source and never sends its user messages again',async t=>{
+    const {service,native}=await fixture(t,folder);let authorized=0,checkpoint=0;
+    service.workflow.status=()=>({id:'legacy',threadId:service.threadId,cutoffTurnId:service.activeTurnId});
+    service.workflow.authorizeLegacyRetry=value=>{assert.deepEqual(value,{taskId:'legacy',acknowledgeDuplicateUsage:true});authorized++;};
+    service._checkpoint=async value=>{assert.deepEqual(value,{explicit:true});checkpoint++;return {state:'synthetic-maintenance'};};
+    assert.deepEqual(await service.maintenance({action:'retry-unknown',taskId:'legacy',acknowledgeDuplicateUsage:true}),{state:'synthetic-maintenance'});assert.equal(authorized,1);assert.equal(checkpoint,1);assert.equal(native.calls.send,0);
+    service.workflow.status=()=>({id:'legacy',threadId:'different',cutoffTurnId:service.activeTurnId});
+    await assert.rejects(service.maintenance({action:'retry-unknown',taskId:'legacy',acknowledgeDuplicateUsage:true}),{code:'CHAT_MAINTENANCE_RETRY_NOT_ALLOWED'});assert.equal(authorized,1);assert.equal(checkpoint,1);
+  });
+  test(folder+': reconnect restores only the current maintenance ledger owned thread locators',async t=>{
+    const {service,native}=await fixture(t,folder);const {ChatGeneration}=require('../'+folder+'/chat-generation.cjs');
+    const generator=new ChatGeneration({projectRoot:service.project.root,fs:service.io,countTokens:value=>Buffer.byteLength(value),runtime:{generate:async()=>{throw Error('no model request');}}});
+    const task=generator.begin({id:'recover-owned',sourceWatermark:'synthetic-source'});task.batches.synthetic={status:'unknown',locator:{threadId:'maintenance-thread',requestId:'request'}};
+    generator.journal.write('memory/maintenance/generation/recover-owned.jsonl',task);generator.journal.write('memory/maintenance/workflow.jsonl',{id:task.id});
+    let captured;service.options.transportFactory=options=>{captured=options;return native;};service.transport=null;service._transport();
+    assert.ok(captured.ownedThreads.some(entry=>entry.threadId==='maintenance-thread'&&entry.projectRoot===service.project.root));
+    assert.equal(native.calls.send,0);assert.equal(native.calls.start,1);
+  });
+  test(folder+': explicit maintenance resume can reconcile an existing handoff without an old foreground capacity proof',async t=>{
+    const {service,native}=await fixture(t,folder);let options,resumed=0;
+    service.workflow.resume=async()=>{resumed++;};service.workflow.status=()=>({id:'archived-task',threadId:service.threadId,cutoffTurnId:service.activeTurnId,completed:{archive:{relativePath:'synthetic.jsonl'}},state:'failed',stage:'memory',reason:'CHAT_EXECUTION_UNKNOWN'});
+    assert.equal((await service.maintenance({action:'status'})).reason,'CHAT_EXECUTION_UNKNOWN');
+    service._checkpoint=async value=>{options=value;return {state:'reconciled-synthetic'};};
+    assert.deepEqual(await service.maintenance({action:'resume'}),{state:'reconciled-synthetic'});
+    assert.deepEqual(options,{explicit:true});assert.equal(resumed,1);assert.equal(native.calls.send,0);assert.equal(native.calls.start,1);
+  });
   test(folder+': an already-connected check revalidates current proof and recovers the same conversation without sending',async t=>{
     const {service,native} = await fixture(t,folder), thread = service.threadId, conversation = service.conversation;
     service.savedContext = {threadId:thread,oldDiskProof:true};

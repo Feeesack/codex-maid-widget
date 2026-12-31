@@ -1,4 +1,5 @@
 'use strict';
+require('./desktop-output.cjs').installDesktopOutputHandlers();
 const { app } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');

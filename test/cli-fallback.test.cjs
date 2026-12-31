@@ -85,7 +85,7 @@ function fixture(variant, { files = [first, second], directories = [], options =
     spawn(file, args, settings) {
       launches.push(file); assert.equal(settings.cwd, temporary); assert.equal(settings.env.CODEX_HOME, env.CODEX_HOME);
       assert.equal(Object.hasOwn(settings, 'shell'), false);
-      assert.equal(args.join(' '), 'app-server --listen stdio:// -c analytics.enabled=false');
+      assert.equal(args.join(' '), 'app-server --listen stdio:// -c analytics.enabled=false -c features.plugins=false');
       const child = launch?.(launches.length, file) || childProcess(); children.push(child); return child;
     } });
   return { ...api, server, launches, children };

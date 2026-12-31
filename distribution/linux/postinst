@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ] && [ -x /lib/apparmor/profile-load ]; then
+  /lib/apparmor/profile-load codex-maid-widget
+fi

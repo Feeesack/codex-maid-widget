@@ -48,6 +48,41 @@
     return {state:status,label:t(labels[status]),detail:t(details[status])};
   }
   function statusText(value,t=value=>value){return t(({active:'有效',tentative:'暂时观察',needs_review:'待复核',withdrawn:'已撤下',suspended:'已暂停',corrected:'已纠正',superseded:'已替代',conflict:'存在冲突',running:'运行中',pending:'待处理',waiting:'等待条件',cancelling:'正在取消',paused:'已暂停',failed:'失败',completed:'已完成',idle:'空闲',unknown:'待核对',cancelled:'已取消',archive:'归档',memory:'记忆',tree:'摘要树',handoff:'近期交接',validate:'校验',load:'加载上下文',switch:'切换对话',candidate:'候选待核验',adopted:'已采用',discarded:'已失效','no-work':'无需处理','no-change':'无需修改','budget-not-ready':'预算暂未就绪','ready-local':'可执行本地检查','local-maintenance':'本地检查','not-ready':'尚未就绪',ready:'已就绪',partial:'部分覆盖',indexing:'正在建立索引',loading:'正在加载',degraded:'词法降级',unavailable:'暂不可用'})[value]||value||'');}
+  function maintenancePresentation(value={},t=value=>value) {
+    // Electron IPC may preserve only a wrapped message, not Error.code.
+    const reason=['running','inflight','completed','startup-ready','idle'].includes(value.state)?'':value.reason??value.code??value.message??'',code=typeof reason==='string'?reason.match(/\b(?:CHAT_[A-Z0-9_]+|MEMORY_[A-Z0-9_]+|GENERATION_TIMEOUT)\b/)?.[0]:null;
+    const unknown=['CHAT_EXECUTION_UNKNOWN','CHAT_GENERATION_SERIAL_ONLY'].includes(code)||value.state==='unknown';
+    const recovery=value.recovery,retryReason=recovery?.reason,canRetry=!['MEMORY_EVIDENCE','MEMORY_STALE'].includes(code)&&recovery?.canRetry===true&&['legacy-execution-unlocatable','maintenance-retry-unconfirmed'].includes(retryReason)&&['failed','paused','unknown'].includes(value.state)&&typeof recovery.taskId==='string'&&/^[A-Za-z0-9_-]{1,160}$/.test(recovery.taskId);
+    const details={
+      CHAT_EXECUTION_UNKNOWN:'整理请求的执行结果尚未确认；原聊天和已完成阶段已保留。请点击“核对并继续整理”。',
+      CHAT_GENERATION_OUTPUT:'整理结果格式未通过校验；原聊天和已完成阶段已保留，请继续整理。',
+      CHAT_GENERATION_OUTPUT_BUDGET:'整理结果超过容量限制；原聊天和已完成阶段已保留，请继续整理。',
+      CHAT_GENERATION_TIMEOUT:'整理请求已超时；原聊天和已完成阶段已保留，请核对停止结果后继续。',
+      GENERATION_TIMEOUT:'整理请求已超时；原聊天和已完成阶段已保留，请核对停止结果后继续。',
+      CHAT_MAINTENANCE_TIME_EXHAUSTED:'本轮整理已达到时间预算，整理已停止；原聊天和已完成阶段已保留。',
+      CHAT_GENERATION_INTERRUPTED:'整理请求已确认中断；原聊天和已完成阶段已保留，可继续整理。',
+      CHAT_MAINTENANCE_STOPPED:'整理已停止；原聊天和已完成阶段已保留。',
+      CHAT_GENERATION_FAILED:'整理请求未能完成；原聊天和已完成阶段已保留，请核对后继续。',
+      CHAT_QUOTA_EXHAUSTED:'当前额度不足，整理已暂停；原聊天和已完成阶段已保留。',
+      MEMORY_EVIDENCE:'本地记忆证据校验未通过，整理尚未完成；原聊天和已完成阶段已保留，请在修复后继续整理。',
+      'quota-exhausted':'额度不足，等待恢复后继续。',
+      'estimated-budget-exhausted':'估算预算已用完，任务已暂停。',
+      'foreground-priority':'先处理当前聊天，稍后继续维护。',
+    };
+    const retryDetail=retryReason==='maintenance-retry-unconfirmed'?'上一次重新整理的原生结果仍未确认；原聊天、归档和旧任务记录会保留。可再尝试一次，可能重复计入额度。':'旧任务缺少定位信息，无法继续核对。原聊天、归档和旧任务记录会保留；可保留记录并重新整理，可能重复计入额度。';
+    const retryConfirmation=retryReason==='maintenance-retry-unconfirmed'?'上一次重新整理的执行结果仍无法确认。再次整理可能重复计入额度。原聊天、归档和旧任务记录都会保留，不会重发你的聊天消息。是否继续？':'旧任务缺少定位信息，无法确认执行结果。重新整理可能重复计入额度。原聊天、归档和旧任务记录都会保留，不会重发你的聊天消息。是否继续？';
+    const retainedEvidence=code==='MEMORY_EVIDENCE'&&value.memoryProgress?.resultRetained===true&&value.memoryProgress?.localValidation==='evidence-failed';
+    const retainedCommit=code==='MEMORY_STALE'&&value.memoryProgress?.resultRetained===true&&value.memoryProgress?.localValidation==='commit-failed';
+    const description=t(retainedEvidence?'本批结果已生成并保存，但本地记忆证据校验未通过，换聊尚未完成。原聊天、归档和生成产物均保留；修复后继续会复用本批结果，后续批次仍可能正常生成。':retainedCommit?'本批结果已保存，本地记忆提交遇到版本或来源顺序冲突。原聊天和已完成批次保留；修复后继续会复用本批结果。':canRetry?retryDetail:details[unknown?'CHAT_EXECUTION_UNKNOWN':code||reason]|| (reason?'整理尚未完成；原聊天和已完成阶段已保留，请核对后继续。':''));
+    const automatic=value.memoryReview?.automatic===true&&value.memoryReview.pending===0&&value.state==='completed'?t('记忆已自动更新。'):'';
+    return {state:unknown?'unknown':value.state||'failed',detail:[description,automatic].filter(Boolean).join(' '),resumeLabel:t(unknown?'核对并继续整理':'继续整理'),canRetry,retryTaskId:canRetry?recovery.taskId:null,retryConfirmation:canRetry?t(retryConfirmation):''};
+  }
+  function maintenanceErrorText(error,t=value=>value,maintenance={}) { return maintenancePresentation({reason:error?.code||error?.message||String(error),memoryProgress:maintenance?.memoryProgress,memoryReview:maintenance?.memoryReview},t).detail; }
+  function memoryReviewPresentation(value={},t=value=>value){
+    const reasons={'protected-persona-core':'已保留现有人设核心','protected-persona-names':'已保留已保存的称呼','stale-names':'已保留较新的称呼','protected-explicit-entry':'已保留明确要求','incomplete-original-turn':'原始来源不完整，已跳过','excluded-source-or-entry':'来源或条目已停用，已跳过','inactive-entry':'条目已停用，已跳过','original-turn-growth-limit':'本轮推断已达到形成上限，已跳过','formation-paused':'自动形成已暂停，已跳过','stale-entry-evidence':'已保留来源较新的档案','temporal-conflict':'已保留时间较新的档案','MEMORY_STALE':'已保留现有档案','MEMORY_TEMPORAL_CONFLICT':'已保留时间较新的档案','MEMORY_EXCLUDED':'来源或条目已停用，已跳过','target-missing':'目标已不存在，已跳过','missing-target-entry':'目标已不存在，已跳过','insufficient-independent-evidence':'已作为暂时观察保存','unresolved-proposed-source':'来源无法确认，已跳过','invalid-proposal-format':'提案格式无效，已跳过'};
+    const resolved=value.status==='resolved',resolution=typeof value.resolution==='string'?value.resolution:value.resolution?.disposition;
+    return {module:t(({persona:'人设',userView:'对我的看法',facts:'事实与约定'})[value.module]||'整理记录'),reason:t(resolved?reasons[value.reason]||'已自动跳过不适用的提案':value.status==='dismissed'?'已保留原记录':'正在自动处理已有整理记录。'),status:t(resolved?'已自动处理':value.status==='dismissed'?'已保留原记录':'自动处理中'),disposition:t(resolved?(resolution==='applied'?'已更新档案':resolution==='kept-current'?'已保留现有档案':'已自动跳过'):value.status==='dismissed'?'已保留原记录':'自动处理中')};
+  }
   function dreamPresentation(value={},t=value=>value) {
     const last=value.last||value,job=value.job||last.job||{},budget=value.budget||last.budget||job.budget||{},observation=value.observation||last.observation||job.observation;
     const state=value.state||job.status||last.state||'not-ready',mode=value.settings?.mode||value.mode||job.mode||'automatic';
@@ -199,5 +234,5 @@
       retranslate: () => { if (state) render(state); },setExpanded,setVisible:value=>{if(!value)setExpanded(false,false);},get isExpanded(){return expanded;},
       dispose: () => unsubscribe?.() };
   }
-  return { readinessText, renderMessages, mountMini, mountModels, imageData, statusText, dreamPresentation, searchPresentation, memorySyncPresentation };
+  return { readinessText, renderMessages, mountMini, mountModels, imageData, statusText, maintenancePresentation, maintenanceErrorText, memoryReviewPresentation, dreamPresentation, searchPresentation, memorySyncPresentation };
 });

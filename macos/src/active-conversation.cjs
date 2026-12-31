@@ -9,12 +9,22 @@ const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const ID = new RegExp(`^${UUID}$`, 'i');
 const LOG_FILE = new RegExp(`^codex-desktop-(${UUID})-([1-9][0-9]*)-t0-i([1-9][0-9]*)-([0-2][0-9][0-5][0-9][0-5][0-9])-([0-9]+)\\.log$`, 'i');
 const RECORD = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z)\s+(?:info|debug|trace|warning|error)\s+(?:\[[^\]\r\n]{1,100}\]\s+){0,3}(thread_stream_view_activity_changed|IAB_LIFECYCLE received browser sidebar owner sync|browser_sidebar_owner_sync|owner_sync(?:_received|_changed)?)\b(.*)$/;
+const RENDERER_RECORD = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z)\s+(?:info|debug|trace|warning|error)\s+\[electron-message-handler\]\s+(.+)$/;
+const WINDOW_FIELDS = new Set(['rendererWebContentsId', 'rendererWindowAppearance', 'rendererWindowFocused', 'rendererWindowId', 'rendererWindowVisible']);
 const ROUTE = new RegExp(`^/(?:local|thread|threads)/(${UUID})(?:[/?#][^\\s]{0,256})?$`, 'i');
 const MAX_LINE_BYTES = 8192;
 const MAX_CARRY_BYTES = 8192;
 const MAX_LOG_CANDIDATES = 128;
+// A desktop can keep historical renderer metadata after a window closes
+// without emitting a final hidden event. Do not let a much older window block
+// a newer route, while keeping genuinely concurrent windows ambiguous.
+const MAX_WINDOW_EVIDENCE_GAP_MS = 2 * 60 * 1000;
 const unknown = reason => ({ status: 'unavailable', reason });
 const numericId = value => typeof value === 'string' && /^[1-9][0-9]{0,9}$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+
+function evidenceAt(window) {
+  return Math.max(window?.classification?.at || 0, window?.route?.at || 0, window?.activity?.at || 0);
+}
 
 function inside(root, file) {
   const relative = path.relative(root, file);
@@ -50,10 +60,48 @@ function boolean(text, name) {
   return value === 'true' ? true : value === 'false' ? false : null;
 }
 
+function rendererMetadata(line) {
+  const match = RENDERER_RECORD.exec(line);
+  if (!match) return null;
+  const at = Date.parse(match[1]);
+  if (!Number.isFinite(at)) return null;
+  // Renderer log records carry window identity independently of stream events
+  // in newer desktops. Read only complete top-level primitive fields: quoted
+  // text and nested objects can contain lookalike fields and are never evidence.
+  const values = new Map(), text = match[2];
+  let start = 0, quoted = false, depth = 0;
+  for (let index = 0; index <= text.length; index++) {
+    const char = text[index];
+    if (quoted) {
+      if (char === '\\') index++;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === '{' || char === '[') depth++;
+    else if (char === '}' || char === ']') { if (--depth < 0) return null; }
+    else if ((!char || /\s/.test(char)) && depth === 0) {
+      const token = text.slice(start, index), split = token.indexOf('=');
+      const name = token.slice(0, split);
+      if (split > 0 && WINDOW_FIELDS.has(name)) {
+        if (values.has(name)) return null;
+        values.set(name, token.slice(split + 1));
+      }
+      start = index + 1;
+    }
+  }
+  if (quoted || depth !== 0 || values.size !== WINDOW_FIELDS.size) return null;
+  const windowId = numericId(values.get('rendererWindowId'));
+  const webContentsId = numericId(values.get('rendererWebContentsId'));
+  const visible = values.get('rendererWindowVisible'), focused = values.get('rendererWindowFocused');
+  const appearance = values.get('rendererWindowAppearance');
+  if (windowId === null || webContentsId === null || !['true', 'false'].includes(visible) ||
+      !['true', 'false'].includes(focused) || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(appearance || '')) return null;
+  return { type: 'classification', at, windowId, webContentsId, visible: visible === 'true', focused: focused === 'true', primary: appearance === 'primary' };
+}
+
 function metadata(line) {
   if (Buffer.byteLength(line) > MAX_LINE_BYTES) return null;
   const match = RECORD.exec(line);
-  if (!match) return null;
+  if (!match) return rendererMetadata(line);
   const at = Date.parse(match[1]);
   if (!Number.isFinite(at)) return null;
   const values = match[3];
@@ -274,7 +322,9 @@ class ActiveConversationDetector {
   _apply(windows, event) {
     let window = windows.get(event.windowId);
     if (!window) { window = { classification: null, route: null, activity: null }; windows.set(event.windowId, window); }
-    if (event.type === 'activity') {
+    if (event.type === 'classification') {
+      if (!window.classification || event.at >= window.classification.at) window.classification = event;
+    } else if (event.type === 'activity') {
       // A background stream can finish after the user has switched chats. Its
       // inactive snapshot belongs to that old view, not to the current route's
       // window. Keep classification and activity scoped together with route.
@@ -340,7 +390,18 @@ class ActiveConversationDetector {
     const check = await this._process(current);
     current();
     if (!sameProcess(process, check)) throw failure('process-changed');
-    const candidates = [...windows.entries()].filter(([, window]) => {
+    // Renderer classification is the only proof that a window is primary and
+    // visible, but its last record can outlive the native window. Anchor
+    // freshness to the newest primary-window evidence in this process/log
+    // session so a stale classification cannot create permanent ambiguity.
+    const allPrimaryWindows = [...windows.entries()].filter(([, window]) =>
+      window.classification?.primary && window.classification.visible);
+    const newestPrimaryAt = allPrimaryWindows.reduce((latest, [, window]) => Math.max(latest, evidenceAt(window)), 0);
+    const primaryWindows = newestPrimaryAt === 0 ? [] : allPrimaryWindows.filter(([, window]) =>
+      newestPrimaryAt - evidenceAt(window) <= MAX_WINDOW_EVIDENCE_GAP_MS);
+    const freshPrimaryIds = new Set(primaryWindows.map(([windowId]) => windowId));
+    const candidates = [...windows.entries()].filter(([windowId, window]) => {
+      if (!freshPrimaryIds.has(windowId)) return false;
       const { classification, route, activity } = window;
       if (!classification?.primary || !classification.visible || !route?.threadId || classification.webContentsId !== route.webContentsId) return false;
       if (activity && activity.webContentsId === route.webContentsId && activity.at >= route.at && !activity.active &&
@@ -352,7 +413,6 @@ class ActiveConversationDetector {
     // A second visible primary window can be showing Home or an unclassified
     // route. Its lack of a chat candidate does not prove the chat window is the
     // one the user is viewing; refuse every such multi-window ambiguity.
-    const primaryWindows = [...windows.values()].filter(window => window.classification?.primary && window.classification.visible);
     if (primaryWindows.length > 1) {
       this._identity('unavailable:multiple-windows');
       return unknown('multiple-windows');

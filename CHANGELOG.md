@@ -1,15 +1,124 @@
 # Changelog
 
+## 0.5.40 — Bubble controls, quota cleanup and Ubuntu preview
+
+- Resize the bubble independently of the character and show the five-hour and weekly windows in a split account ring. Preserve the character anchor while resizing and moving between displays. Thanks to ICsuki for [#9](https://github.com/Feeesack/codex-maid-widget/pull/9).
+- Optionally show five fixed status labels for conversations initiated by the companion. The feature starts off every session. Inspired by Here-aperon's [#11](https://github.com/Feeesack/codex-maid-widget/pull/11).
+- Isolate each quota query in a Windows job or a dedicated POSIX process group. Keep plugin start-up disabled for the quota process only. See [#10](https://github.com/Feeesack/codex-maid-widget/issues/10).
+- Add an [Ubuntu 24.04 amd64 X11 preview](docs/UBUNTU.md) with a standalone widget, manual conversation selection and a settings menu for desktops without a tray. See [#3](https://github.com/Feeesack/codex-maid-widget/issues/3).
+- [Release notes / 双语发布说明](docs/releases/0.5.40.md)
+- [中文改动与验证范围](docs/changes-0.5.40.md)
+
+## 0.5.28 — Restore automatic current-chat detection
+
+- Accept complete renderer window metadata independently of stream activity events, which no longer include window identity in the current desktop. Continue selecting chats only from verified window routes.
+- Preserve legacy logs, multi-window ambiguity checks, auxiliary-window filtering and bounded metadata-only reads.
+- 修复新版 Codex 中“未识别当前对话”：用同进程完整窗口元数据验证主窗口，继续按路由识别当前聊天。
+- Local source/runtime update only. Generated installers remain v0.5.14; no installer or GitHub publication.
+
+## 0.5.27 — Recover later tree failures automatically
+
+- Track automatic maintenance recovery by failure stage and batch, so a later tree output failure can be recovered once after an earlier timeout recovery already ran.
+- Keep the one-attempt guard durable and phase-specific; repeated reconnects cannot loop.
+- 树阶段失败也会自动续接一次，仍不重放未知执行或用户主动停止的任务。
+- Local source/runtime update only. Generated installers remain v0.5.14; no installer or GitHub publication.
+
+## 0.5.26 — Keep tree maintenance moving after invalid model output
+
+- If a tree prime or parent summary exceeds the local output contract twice, use a source-only navigation summary and continue publishing the archive/tree/handoff. The original entries remain available for retrieval.
+- 不再因树整理摘要输出超预算而让整次换聊失败；模型摘要不合格时自动降级为真实来源导航。
+- Local source/runtime update only. Generated installers remain v0.5.14; no installer or GitHub publication.
+
+## 0.5.25 — Automatically resume a safe maintenance timeout
+
+- Automatically retry once when a completed extraction is followed by a pre-dispatch maintenance timeout; unknown execution and user-stopped tasks remain manual recovery cases.
+- Keep the retry claim durable so reconnects cannot repeat it.
+- 本机旧任务会自动续接一次可确认未发出的整理请求，不要求用户再点“继续整理”。
+- Local source/runtime update only. Generated installers remain v0.5.14; no installer or GitHub publication.
+
+## 0.5.24 — Finish memory updates automatically
+
+- Remove the manual proposal approval workflow. Apply valid changes automatically; retain current authoritative values for obsolete or protected proposals, and keep an optional read-only processing history. Resolve the previous version's pending items locally without another model request.
+- Remove the remote quota polling dependency from required checkpoint generation. A stalled quota endpoint no longer aborts extraction, memory views or summaries before model dispatch; native quota enforcement and actual request safeguards remain.
+- Handle closed desktop stdout/stderr pipes narrowly so logging failures do not raise an Electron main-process error dialog.
+- 换聊自动更新记忆，不再要求用户逐条复核或手工复制保存；修复人设视图前额度查询约15秒超时，以及日志管道断开引发的 EPIPE 弹窗。
+- Local source/runtime update only. Generated installers remain v0.5.14; no installer or GitHub publication.
+
+## 0.5.23 — Review proposals individually and finish the handoff
+
+- Replace whole-batch proposal rejection with one shared sequential planner: retain rejected items for review and atomically commit valid changes. Real storage, source, version and uncertain-execution failures still stop safely.
+- Preserve conflicting chat facts as explicit conflict revisions instead of silently discarding a version or continuing to claim the old fact is current. Keep saved names and management edits authoritative.
+- Add persistent review lists, current/proposed comparisons and explicit dismissal without another model call. Repair unusable summary references with clearly labelled source navigation, and keep complete required context when selecting optional view content.
+- 修复第四批旧名称提案导致整批再次中断的架构问题：按条目规划、保留待复核并提交其他合格项；待复核可跨聊天查看，冲突不伪称有效事实。已完成生成结果持续复用。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.22 — Let later source batches update explicit chat facts
+
+- Use verified archive message order for facts from the same conversation, instead of mistaking memory publication time for source time. Allow later explicit chat facts to update earlier chat facts, preserving manual edits and withdrawals.
+- Retire normal revisions without permanently excluding the entry or its original archive. Preserve identical same-source facts without creating another entry revision.
+- Repair empty summary navigation and exact display references locally; restore required boundaries from the saved source instead of repeatedly rejecting generated presentation output.
+- 修复第3批更新前批事实时的 MEMORY_STALE：正常增量事实不再被当作旧推断覆盖，已完成的提取与repair产物继续复用。正常修订、撤回和管理保存分别处理；空导航、裸引用及必需边界展示尽量本地补齐。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.21 — Commit valid memory proposals after generation
+
+- Reuse completed extraction artifacts after local validation failures. Keep automatic core edits, incomplete-source proposals and growth overflow as indexed review candidates while committing eligible facts.
+- Resolve supporting evidence across complete original turns, charge growth to the latest verified trigger, and apply impression thresholds only to persona/user-view entries. Downgrade unsupported impressions to tentative without inventing evidence.
+- 修复模型生成成功后因记忆证据和自动核心人设分类而整批失败的问题；保留原产物及待复核索引，合规事实继续提交，不重复生成本批。界面区分本地校验失败与未知执行，并显示待复核数量。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.20 — Smaller maintenance batches with visible progress
+
+- Let accepted maintenance generation run until completion or an explicit stop, while keeping bounded preparation RPCs and the existing call/input/output budgets.
+- Persist smaller adaptive source batches, reuse completed work, and show preparation, native generation, source counts, view generation and elapsed time without inventing an ETA.
+- 对已进入模型的维护取消固定时间截断，仍可停止；来源按较小批次整理，计划和结果可恢复，已有成功或未知请求不重复发送。显示真实批次与耗时，保留原聊天、图片和 JSONL 归档。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.19 — Fix project binding before the first maintenance turn
+
+- Reuse the verified native thread-start project binding for the first turn. Avoid metadata updates before the new thread has a persisted record; resumed threads still receive full ownership checks.
+- Classify project preflight failures as not executed and retain only safe RPC method/code diagnostics. Preserve unknown protection after an actual model dispatch.
+- 修复真实故障：维护线程尚未物化时提前更新项目元数据导致首个模型请求根本未发出。首次发送复用已核验绑定，已有线程仍严格核对；兼容旧 continuation 并保留原归档、未知记录和预算。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.18 — Bounded recovery after an unconfirmed maintenance retry
+
+- Distinguish a continuation whose native turn is still unconfirmed from the original legacy task. Allow one explicit follow-up while preserving both prior ledgers, archives and reserved budgets.
+- Explain native retry uncertainty directly in the maintenance UI and prevent a third continuation branch.
+- 将“恢复请求再次未确认”与旧任务定位缺失分开处理；保留所有旧账本、归档和预算，只允许一次受限的明确重试，不会重发聊天消息。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.17 — Auditable recovery for stranded maintenance tasks
+
+- Add an explicit, user-confirmed recovery path for the pre-0.5.16 maintenance task that lost its native locator. Preserve the old unknown ledger, archive and reserved budget; create one linked continuation instead of replaying the chat.
+- Reuse the completed archive through the remaining handoff stages, reject stale or partial tasks, and prevent duplicate continuation IDs after a write interruption.
+- Refresh the maintenance UI from the latest state after retry errors so old recovery buttons and statuses cannot overwrite the actual result.
+- 为旧版丢失原生定位的换聊任务增加明确确认的可审计恢复入口：保留未知账本、归档和已预留预算，只建立一次关联 continuation，不重发聊天消息。
+- 复用已完成归档继续未完成阶段，拒绝陈旧、部分提交和重复授权；修复失败后 UI 用最新状态刷新。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
+## 0.5.16 — Recoverable conversation maintenance
+
+- Persist maintenance request locators before dispatch and reconcile the original native turn before resuming. Reuse verified results without replaying uncertain requests; keep the original conversation and completed archive stages.
+- Distinguish invalid JSON, output capacity errors and confirmed interruptions from unknown execution. Allow one bounded result repair and reuse its completed artifact after restart.
+- Replace raw IPC errors with bilingual recovery guidance and let an explicit maintenance resume proceed when the old foreground capacity proof needs recovery.
+- Resolve ONNX native binding directories from the installed package's ABI declaration, supporting the refreshed N-API v6 payload without accepting stale v3 files.
+- 修复手动换聊在记忆整理阶段遇到执行未知后无法核对恢复的问题；保存请求定位信息，核对原生终态并复用结果，保留原聊天及已完成归档。
+- 区分输出格式、容量、已确认中断与执行未知；结果仅有限修复一次，成功产物重启后复用。维护界面提供中英核对提示，不回显远端异常正文。
+- Local source/runtime update only. The latest generated installers remain v0.5.14; no new installer or GitHub publication.
+
 ## 0.5.15 — Project relocation and CI maintenance
 
 - Fix chat-project relocation on Node versions that reject an already-created copy destination. Existing projects are preserved, and overlapping or occupied destinations remain rejected.
 - Update native-window fixtures for the compressed stdin bootstrap and current Windows visibility/close behavior. Open the display settings panel before real pointer drag checks.
 - Isolate synthetic chat-service tests from unrelated native model initialization; real semantic retrieval remains covered separately.
+- Upgrade Electron to 44.10.0 and the local semantic runtime to Transformers 4.3.2 / ONNX Runtime 1.30.0 with Sharp 0.35.5, removing the audited high-severity dependency advisories from the source maintenance tree. The semantic manifest and both platform lockfiles stay aligned.
 - Source and local runtime maintenance version. The published v0.5.14 installers and checksums remain unchanged.
 
 - 修复聊天项目迁移时预先创建目标目录导致的 `EEXIST`，保留原目录、重叠及已占用目标保护。
 - 更新原生窗口测试以匹配压缩 stdin 引导协议和当前 Windows 显示/关闭流程；真实拖拽测试先打开显示设置面板。
 - 合成聊天服务测试隔离无关的原生模型初始化，真实语义检索仍有独立回归覆盖。
+- 将 Electron 升级到 44.10.0，并将本地语义运行时升级到 Transformers 4.3.2、ONNX Runtime 1.30.0 和 Sharp 0.35.5，移除本次审计发现的高危依赖告警；两端锁文件与语义清单保持一致。
 - 本节记录源码及本机维护版本；已发布的 v0.5.14 安装包与校验值保持不变。
 
 ## 0.5.14 — Companion chat, persistent memory, reset reminders and a clearer interface

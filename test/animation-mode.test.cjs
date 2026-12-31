@@ -19,7 +19,7 @@ function harness(folder, animationMode, systemReduced, sound = true) {
   let now = 0, nextFrame = 1;
   const media = {matches:systemReduced,listeners:[],addEventListener(_event,callback) {this.listeners.push(callback);}};
   const audio = [], frames = new Map();
-  const context = {
+  const context = { MaidQuotaWindow:require(path.join(__dirname, '..', folder, 'src/quota-window.js')),
     $:id => nodes.get(id),current:{settings:{animationMode,sound},snapshot:{buckets:[{id:'fixture',primary:{remainingPercent:82}}]}},
     matchMedia:() => media,performance:{now:() => now},reveal() {},
     queueMicrotask:callback=>callback(),drainAccountResetNotices() {},

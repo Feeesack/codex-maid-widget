@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { ChildProcess, execFile } = require('node:child_process');
 const { StringDecoder } = require('node:string_decoder');
 const { createHash } = require('node:crypto');
 const { version: APP_VERSION } = require('../package.json');
@@ -191,9 +191,58 @@ function findCodexExecutable(explicitPath, options = {}) {
   return findCodexCandidate(explicitPath, { homedir: os.homedir(), readBundle: bundle => macBundleReader.read(bundle), ...options });
 }
 
-function spawnCodex(executable, args, options) {
+function spawnCodex(executable, args, options, direct) {
   const invocation = codexCommandInvocation(executable, args, { env: options.env });
-  return spawn(invocation.file, invocation.args, { ...options, ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) });
+  return require('./quota-process.cjs').spawnQuotaProcess(invocation, options, direct);
+}
+
+// Run tree termination before closing stdin: a live root is needed to
+// identify its descendants. Never select processes by executable name.
+function stopQuotaChild(child, options) {
+  const platform = options.platform || process.platform;
+  const run = options.execFile || execFile;
+  const finish = () => {
+    try { child.stdin.destroy(); } catch {}
+    try { child.kill(); } catch {}
+  };
+  const { pid } = child;
+  // Never look up a dead root by PID. A later process can reuse it.
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid > 0xffffffff || pid === process.pid || pid === process.ppid
+      || child.exitCode != null || child.signalCode != null || child.killed) {
+    finish();
+    return null;
+  }
+  if (require('./quota-process.cjs').isQuotaJob(child)) {
+    // Terminate only this launcher's live process handle. Closing its job
+    // releases the CLI and descendants without a race against PID reuse.
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); child.removeListener('exit', done); resolve(); };
+      const timer = setTimeout(done, 2000);
+      child.once('exit', done);
+      finish();
+    });
+  }
+  if ((platform === 'darwin' || platform === 'linux') && platform === process.platform && child instanceof ChildProcess) {
+    // Only the quota transport starts in its own process group. Never
+    // signal the enclosing Electron, terminal or desktop Codex group.
+    try { process.kill(-pid, 'SIGKILL'); } catch { /* fall back to the child handle */ }
+    finish();
+    return null;
+  }
+  const root = ['SystemRoot', 'windir'].map(name => environmentValue(process.env, name, 'win32'))
+    .find(value => typeof value === 'string' && /^[a-z]:[\\/]/i.test(value) && !/[\0\r\n]/.test(value));
+  if (platform !== 'win32' || !root || (run === execFile && !(child instanceof ChildProcess))) {
+    finish();
+    return null;
+  }
+  return new Promise(resolve => {
+    const done = () => { finish(); resolve(); };
+    try {
+      run(path.win32.join(root, 'System32', 'taskkill.exe'),
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 2000, maxBuffer: 64 * 1024 }, done);
+    } catch { done(); }
+  });
 }
 
 class ReadOnlyAppServer {
@@ -204,13 +253,17 @@ class ReadOnlyAppServer {
     this.sequence = 0;
     this.child = null;
     this.connecting = null;
+    this.stopping = null;
     this.closed = false;
     this.generation = 0;
     this.discovery = null;
   }
 
   async connect() {
+    const generation = this.generation;
+    if (this.stopping) await this.stopping;
     if (this.closed) throw Object.assign(new Error('Closed'), { code: 'CLOSED' });
+    if (generation !== this.generation) throw Object.assign(new Error('Connection superseded'), { code: 'INVALIDATED' });
     if (this.connecting) return this.connecting;
     if (this.child) return;
     const connecting = this.start();
@@ -254,6 +307,7 @@ class ReadOnlyAppServer {
           if (this.child !== connected) throw Object.assign(new Error('App-server exited during startup'), { code: 'EXIT' });
           return;
         } catch (error) {
+          if (this.stopping) await this.stopping;
           const cancelled = interrupted(); if (cancelled) throw cancelled;
           // Only launch/initialize failures may select another automatically
           // discovered CLI. Login and later account RPCs never use this path.
@@ -272,8 +326,9 @@ class ReadOnlyAppServer {
     }
   }
 
-  async startCandidate(executable, timeoutMs) {
+  async startCandidate(executable, timeoutMs, direct = false) {
     const deadline = Date.now() + timeoutMs;
+    const generation = this.generation;
     const env = { ...(this.options.env || process.env) };
     if (this.options.codexHome) {
       for (const key of Object.keys(env)) if (key.toUpperCase() === 'CODEX_HOME') delete env[key];
@@ -284,7 +339,10 @@ class ReadOnlyAppServer {
       // Process-local analytics override; never rewrites the user's config.
       // This client only sends the account-read methods above, never thread/start.
       '-c', 'analytics.enabled=false',
-    ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env, cwd: os.tmpdir() });
+      // Quota-only process: skip plugin startup sync without changing the user's config.
+      '-c', 'features.plugins=false',
+    ], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env, cwd: os.tmpdir(),
+      detached: process.platform === 'darwin' || process.platform === 'linux' }, direct);
     this.child = child;
     let failure;
     const fail = error => {
@@ -337,7 +395,16 @@ class ReadOnlyAppServer {
       await this.notifyInitialized(child, Math.max(1, deadline - Date.now()));
       if (this.child !== child) throw failure || Object.assign(new Error('App-server exited during startup'), { code: 'EXIT' });
       return child;
-    } catch (error) { this.releaseChild(child, error); throw error; }
+    } catch (error) {
+      this.releaseChild(child, error);
+      if (!direct && require('./quota-process.cjs').guardUnavailable(child)) {
+        if (this.stopping) await this.stopping;
+        const remaining = deadline - Date.now();
+        if (!this.closed && generation === this.generation && !this.discovery?.signal.aborted && remaining > 0)
+          return this.startCandidate(executable, remaining, true);
+      }
+      throw error;
+    }
   }
 
   notifyInitialized(child, timeoutMs) {
@@ -392,7 +459,11 @@ class ReadOnlyAppServer {
       if (request.child !== child) continue;
       clearTimeout(request.timer); this.pending.delete(id); request.reject(error);
     }
-    try { child.stdin.destroy(); } catch {} try { child.kill(); } catch {}
+    const stopping = stopQuotaChild(child, this.options);
+    if (stopping) {
+      this.stopping = stopping;
+      stopping.then(() => { if (this.stopping === stopping) this.stopping = null; });
+    }
   }
 
   disconnect(error = Object.assign(new Error('Closed'), { code: 'CLOSED' })) {
@@ -400,9 +471,10 @@ class ReadOnlyAppServer {
     this.discovery?.abort(); this.discovery = null;
     this.connecting = null;
     this.releaseChild(this.child, error);
+    return this.stopping;
   }
 
-  close() { this.closed = true; this.disconnect(); }
+  close() { this.closed = true; return this.disconnect(); }
 }
 
 // Incremental reader: scans file metadata, but only reads changed logs. Content is
@@ -719,11 +791,15 @@ class CodexDataSource {
       // its transport. A late old read must never close the newer connection.
       // Each refresh already reconnects to the current login; retaining this
       // read-only app-server between refreshes serves no purpose.
-      if (revision === this.revision) this.server.disconnect?.();
+      if (revision === this.revision) {
+        await this.server.disconnect?.();
+        // Account change or shutdown can arrive while the old tree is stopping.
+        if (revision !== this.revision) return superseded();
+      }
     }
   }
 
-  close() { this.closed = true; this.revision++; this.accountPresentation = null; this.accountProfileReader?.close?.(); this.server.close(); }
+  close() { this.closed = true; this.revision++; this.accountPresentation = null; this.accountProfileReader?.close?.(); return this.server.close(); }
 }
 
 module.exports = {

@@ -10,17 +10,14 @@ const { randomUUID } = require('node:crypto');
 const WINDOW_MINUTES = 300;
 const WINDOW_SECONDS = WINDOW_MINUTES * 60;
 const WEEK_MINUTES = 7 * 24 * 60;
-const WEEK_SECONDS = WEEK_MINUTES * 60;
+const { timestamp, percentage, remaining, deadline, selectWindow } = require('./quota-window.js');
 const MAX_ACCOUNTS = 100;
 const MAX_FILE_BYTES = 1024 * 1024;
-const MAX_TIMESTAMP = 253402300799;
 const PLAN_LABELS = Object.freeze({ free: 'Free', go: 'Go', plus: 'Plus', pro: 'Pro', team: 'Team',
   business: 'Business', enterprise: 'Enterprise', edu: 'Education', education: 'Education' });
 const PERSONAL_PLANS = new Set(['free', 'go', 'plus', 'pro']);
 const WORKSPACE_PLANS = new Set(['team', 'business', 'enterprise', 'edu', 'education']);
 const fingerprint = value => typeof value === 'string' && /^[a-fA-F0-9]{64}$/.test(value) ? value.toLowerCase() : null;
-const timestamp = value => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_TIMESTAMP ? value : null;
-const percentage = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
 // Retain safe future protocol plan names (for example a new pro variant), while
 // never accepting account identity strings or guessing their workspace scope.
 const planType = value => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value.toLowerCase() : null;
@@ -65,27 +62,6 @@ function refreshLabel(account) {
   return account;
 }
 
-function selectWindow(buckets, minutes = WINDOW_MINUTES) {
-  if (!Array.isArray(buckets)) return null;
-  const candidates = [];
-  for (const bucket of buckets.slice(0, 100)) {
-    if (!bucket || typeof bucket !== 'object') continue;
-    const bucketId = typeof bucket.id === 'string' ? bucket.id.slice(0, 160) : '';
-    for (const kind of ['primary', 'secondary']) {
-      const window = bucket[kind];
-      if (window && typeof window === 'object' && window.windowDurationMins === minutes) {
-        candidates.push({ bucketId, kind, window });
-      }
-    }
-  }
-  // The general Codex bucket wins, followed by a stable bucket/slot order.
-  // Match the exact duration: weekly and five-hour quotas never substitute.
-  candidates.sort((a, b) => Number(b.bucketId === 'codex') - Number(a.bucketId === 'codex') ||
-    (a.bucketId < b.bucketId ? -1 : a.bucketId > b.bucketId ? 1 : 0) ||
-    Number(a.kind === 'secondary') - Number(b.kind === 'secondary'));
-  return candidates[0]?.window || null;
-}
-
 function readLedger(file) {
   try {
     // Do not follow a registry symlink into an unrelated or authentication file.
@@ -117,6 +93,10 @@ function readLedger(file) {
         observedAt: timestamp(item.observedAt), remainingPercent: percentage(item.remainingPercent),
         weeklyObservedAt: timestamp(item.weeklyObservedAt), weeklyRemainingPercent: percentage(item.weeklyRemainingPercent),
         weeklyResetsAt: timestamp(item.weeklyResetsAt),
+        // Which windows the last observation actually carried. `null` means the
+        // record predates this field, so absence must not be read as "no window".
+        hasFiveHour: typeof item.hasFiveHour === 'boolean' ? item.hasFiveHour : null,
+        hasWeekly: typeof item.hasWeekly === 'boolean' ? item.hasWeekly : null,
         confirmedResetsAt, resetSource: confirmedResetsAt ? item.resetSource === 'observed' ? 'observed' : 'estimated' : null,
         alertedThrough: timestamp(item.alertedThrough) || 0,
       });
@@ -142,7 +122,7 @@ class AccountRegistry {
 
   _seconds(now) {
     const millis = now === undefined ? this.now() : now;
-    if (typeof millis !== 'number' || !Number.isFinite(millis) || millis <= 0 || millis / 1000 > MAX_TIMESTAMP) {
+    if (typeof millis !== 'number' || !Number.isFinite(millis) || timestamp(millis / 1000) === null) {
       throw new TypeError('The account registry clock must return Unix milliseconds');
     }
     return millis / 1000;
@@ -192,6 +172,7 @@ class AccountRegistry {
         planType: null, firstSeenAt: seconds, lastSeenAt: seconds, observedAt: null, remainingPercent: null,
         weeklyObservedAt: null, weeklyRemainingPercent: null, weeklyResetsAt: null,
         confirmedResetsAt: null, resetSource: null, alertedThrough: 0,
+        hasFiveHour: null, hasWeekly: null,
       };
       accounts.push(account); nextOrdinal += 1;
     }
@@ -210,15 +191,9 @@ class AccountRegistry {
     const window = selectWindow(input.buckets);
     if (window) {
       account.observedAt = seconds;
-      account.remainingPercent = percentage(window.remainingPercent);
-      if (account.remainingPercent === null && percentage(window.usedPercent) !== null) {
-        account.remainingPercent = 100 - window.usedPercent;
-      }
-      const reset = timestamp(window.resetsAt);
-      // Reject unit mistakes and implausible future deadlines. An observation
-      // can arrive just after its boundary, but cannot imply a recurring timer.
-      const validReset = reset !== null && reset >= seconds - WINDOW_SECONDS && reset <= seconds + WINDOW_SECONDS + 60;
-      if (validReset) {
+      account.remainingPercent = remaining(window);
+      const reset = deadline(window.resetsAt, WINDOW_MINUTES, seconds);
+      if (reset !== null) {
         const previouslyTracked = account.confirmedResetsAt === reset;
         account.confirmedResetsAt = reset;
         account.resetSource = 'observed';
@@ -234,12 +209,15 @@ class AccountRegistry {
     const weekly = selectWindow(input.buckets, WEEK_MINUTES);
     if (weekly) {
       account.weeklyObservedAt = seconds;
-      account.weeklyRemainingPercent = percentage(weekly.remainingPercent);
-      if (account.weeklyRemainingPercent === null && percentage(weekly.usedPercent) !== null) account.weeklyRemainingPercent = 100 - weekly.usedPercent;
-      const reset = timestamp(weekly.resetsAt);
-      // A response without a usable deadline cannot erase the last known
-      // boundary and make an old weekly observation live forever.
-      if (reset !== null && reset >= seconds - WEEK_SECONDS && reset <= seconds + WEEK_SECONDS + 60) account.weeklyResetsAt = reset;
+      account.weeklyRemainingPercent = remaining(weekly);
+      const reset = deadline(weekly.resetsAt, WEEK_MINUTES, seconds);
+      if (reset !== null) account.weeklyResetsAt = reset;
+    }
+    // Only the exact periods observed on this poll drive the visible row.
+    // This does not delete older observations or change alarm scheduling.
+    if (Array.isArray(input.buckets)) {
+      account.hasFiveHour = !!window;
+      account.hasWeekly = !!weekly;
     }
     this._commit(accounts, nextOrdinal);
     return true;
@@ -252,6 +230,10 @@ class AccountRegistry {
         const resetsAt = account.confirmedResetsAt;
         const expired = resetsAt !== null && resetsAt <= seconds;
         const weeklyExpired = account.weeklyResetsAt !== null && account.weeklyResetsAt <= seconds;
+        // One window only: the weekly deadline is then the whole story, so the
+        // status and the ring must be driven by it instead of the absent
+        // five-hour window.
+        const weeklyOnly = account.hasFiveHour === false && account.hasWeekly === true;
         return {
           id: account.id, label: account.label, autoLabel: account.autoLabel, labelSource: account.labelSource,
           userEdited: account.userEdited, profileNickname: account.profileNickname,
@@ -262,8 +244,11 @@ class AccountRegistry {
           remainingPercent: expired ? null : account.remainingPercent,
           weeklyRemainingPercent: weeklyExpired ? null : account.weeklyRemainingPercent,
           weeklyObservedAt: account.weeklyObservedAt, weeklyResetsAt: account.weeklyResetsAt,
+          hasFiveHour: account.hasFiveHour, hasWeekly: account.hasWeekly, weeklyOnly,
           resetsAt, resetSource: resetsAt === null ? null : account.resetSource,
-          status: resetsAt === null ? 'unknown' : expired ? 'awaiting-confirmation' : 'countdown',
+          status: weeklyOnly
+            ? account.weeklyResetsAt === null ? 'unknown' : weeklyExpired ? 'awaiting-confirmation' : 'countdown'
+            : resetsAt === null ? 'unknown' : expired ? 'awaiting-confirmation' : 'countdown',
           windowDurationMins: WINDOW_MINUTES,
           elapsedPercent: resetsAt === null ? null : Math.max(0, Math.min(100, (seconds - (resetsAt - WINDOW_SECONDS)) / WINDOW_SECONDS * 100)),
         };

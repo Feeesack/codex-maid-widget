@@ -5,6 +5,20 @@ const { LIMITS, within } = require('./chat-policy.cjs');
 function digest(value) { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 function ref(node) { return `${node.id}@v${node.version}`; }
 function stableNodeId(level, children) { const hex = digest({ level, children }).slice(0, 32); return `L${level}-${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`; }
+const DEFAULT_GUIDE = '请根据来源引用回查原始记录。';
+function childReference(value, sources) {
+  const normalized = /^(L[1-9]\d*-[a-f0-9-]{36}@v[1-9]\d*)\/(I\d+)$/.test(value) ? value.replace(/\/(I\d+)$/, '#$1') : value;
+  const match = /^(L[1-9]\d*-[a-f0-9-]{36}@v[1-9]\d*)#(I(\d+))$/.exec(normalized);
+  if (!match) return normalized;
+  const children = sources.filter(source => typeof source !== 'string' && ref(source) === match[1]);
+  if (children.length !== 1) return normalized;
+  const child = children[0];
+  if (child.content.entries.some(entry => entry.id === match[2])) return normalized;
+  const number = Number(match[3]);
+  if (!Number.isSafeInteger(number) || number < 1) return normalized;
+  const candidates = child.content.entries.filter(entry => /^I\d+$/.test(entry.id) && Number(entry.id.slice(1)) === number);
+  return candidates.length === 1 ? `${match[1]}#${candidates[0].id}` : normalized;
+}
 
 // A published leaf represents exactly one C, regardless of source batches.
 // Model generation is injected and must be dispatched by MaintenanceTask.
@@ -74,12 +88,12 @@ class SummaryTree {
     return node;
   }
   validateContent(content, sources, {leaf=false,conversationId,limit=LIMITS.node}={}) {
-    if(!content || typeof content.text!=='string' || typeof content.guide!=='string' || !content.guide ||
+    if(!content || typeof content.text!=='string' || typeof content.guide!=='string' ||
         !Array.isArray(content.entries) || !content.entries.length) throw new Error('CHAT_SUMMARY_CONTENT_INVALID');
-    const cleaned={text:content.text,guide:content.guide,entries:content.entries.map((entry,index)=>{
+    const cleaned={text:content.text,guide:content.guide.trim()?content.guide:DEFAULT_GUIDE,entries:content.entries.map((entry,index)=>{
       if(!entry || typeof entry.text!=='string' || !entry.text || !Array.isArray(entry.refs) || !entry.refs.length ||
           entry.refs.some(r=>typeof r!=='string')) throw new Error('CHAT_SUMMARY_SOURCE_REQUIRED');
-      const normalized=entry.refs.map(r=>!leaf&&/^(L[1-9]\d*-[a-f0-9-]{36}@v[1-9]\d*)\/(I\d+)$/.test(r)?r.replace(/\/(I\d+)$/,'#$1'):r);
+      const normalized=entry.refs.map(r=>leaf?r:childReference(r,sources));
       for(const r of normalized) {
         if(leaf) {
           if(!r.startsWith(`${conversationId}/M`) || typeof this.resolveSource!=='function' || !this.resolveSource(r)) throw new Error('CHAT_SUMMARY_SOURCE_UNRESOLVED');

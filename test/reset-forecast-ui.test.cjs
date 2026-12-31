@@ -143,12 +143,12 @@ for (const folder of ['', 'macos']) {
     h.$('reset-source').listeners.click({stopPropagation() {}});await Promise.resolve();
     assert.match(h.notices.at(-1),/暂未打开/);
   });
-  test(`${platform}: upgrading seven-page preferences appends only the forecast page`, () => {
+  test(`${platform}: upgrading seven-page preferences appends forecast and IP purity pages`, () => {
     const {sanitize}=require(path.join(__dirname,'..',folder,'src/settings.cjs'));
     const order=['week','phrase','quota','conversation','lastTurn','accounts','today'];
     const hidden=['phrase','conversation','accounts'];
     const next=sanitize({bubblePageOrder:order,bubbleHiddenPages:hidden,mode:'today',defaultBubblePage:'week',phrases:['保留台词'],activeCharacterId:'custom-kept',sound:false});
-    assert.deepEqual(next.bubblePageOrder,[...order,'resetForecast']);assert.deepEqual(next.bubbleHiddenPages,hidden);
+    assert.deepEqual(next.bubblePageOrder,[...order,'resetForecast','ipPurity']);assert.deepEqual(next.bubbleHiddenPages,hidden);
     assert.equal(next.defaultBubblePage,'week');assert.equal(next.mode,'today');
     assert.deepEqual(next.phrases,['保留台词']);assert.equal(next.activeCharacterId,'custom-kept');assert.equal(next.sound,false);
     assert.equal(sanitize({...next,mode:'resetForecast',defaultBubblePage:'resetForecast'}).defaultBubblePage,'resetForecast');

@@ -8,11 +8,13 @@ const { createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { findCodexCandidate, resolveCodexExecutable, codexCommandInvocation, environmentValue } = require('./codex-cli.cjs');
+const { nativeId, only, validTurn, validNotification, consistentStart, PendingEvents } = require('./chat-live.cjs');
 const APP_VERSION = require('../package.json').version;
 const TERMINAL = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
 const RECOVERY_SCENARIOS = Object.freeze(['originalText', 'compression', 'pagination', 'reconnect', 'normalRestart', 'appendRelations', 'terminalStates', 'originalAttachments', 'toolIsolation']);
 const MUTATIONS = new Set(['thread/start', 'thread/resume', 'thread/name/set', 'thread/metadata/update', 'project/create', 'turn/start', 'turn/steer', 'turn/interrupt']);
 const SAFE_METHODS = new Set(['account/read', 'account/rateLimits/read', 'model/list', 'thread/read', 'thread/turns/list', 'thread/items/list']);
+const RPC_DIAGNOSTIC_METHODS = new Set([...SAFE_METHODS, ...MUTATIONS, 'initialize', 'config/read', 'project/list', 'project/read']);
 const DISABLED_FEATURES = Object.freeze(['shell_tool', 'unified_exec', 'exec_tool', 'js_repl', 'view_image', 'multi_agent', 'multi_agent_v2',
   'goals', 'image_generation', 'apps', 'plugins', 'remote_plugin', 'sleep_tool', 'tool_suggest', 'in_app_browser', 'in_app_local_automation', 'hooks', 'skill_search', 'default_mode_request_user_input',
   'code_mode', 'code_mode_only', 'code_mode_host', 'code_mode_interrupt', 'code_mode_prewarm']);
@@ -23,6 +25,11 @@ const READ_TOOLS = Object.freeze([
 ]);
 const identifier = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\0\r\n]/.test(value);
 const error = (code, message = code, executionState) => Object.assign(new Error(message), { code, ...(executionState ? { executionState } : {}) });
+function rpcDiagnostic(failure, method, nativeCode) {
+  if (RPC_DIAGNOSTIC_METHODS.has(method)) failure.rpcMethod = method;
+  if (Number.isSafeInteger(nativeCode) && nativeCode >= -2147483648 && nativeCode <= 2147483647) failure.nativeCode = nativeCode;
+  return failure;
+}
 // The app-server error body can contain arbitrary server text. Keep only a
 // small, stable classification so the UI can explain a writer lock without
 // retaining or exposing remote diagnostics, prompts, or tokens.
@@ -39,7 +46,7 @@ function classifyRemoteError(remote) {
   // message classification it remains the generic RPC error.
   return 'RPC_ERROR';
 }
-function remoteError(remote, mutating) {
+function remoteError(remote, mutating, method) {
   const code = classifyRemoteError(remote);
   const message = code === 'THREAD_WRITER_CONFLICT'
     ? '当前聊天正被 Codex 客户端占用，请先关闭该聊天后再从桌宠发送。'
@@ -49,7 +56,7 @@ function remoteError(remote, mutating) {
   // resume was created, so the caller may retry after the external condition
   // changes. Other mutating RPC failures stay unknown and must be reconciled.
   const executionState = mutating ? ['ACCOUNT_CHANGED', 'THREAD_WRITER_CONFLICT', 'THREAD_NOT_LOADED'].includes(code) ? 'not-executed' : 'unknown' : undefined;
-  return error(code, message, executionState);
+  return rpcDiagnostic(error(code, message, executionState), method, remote?.code);
 }
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -136,9 +143,9 @@ function prepareInput({ text, content }) {
 }
 
 function safeItem(item, context = {}) {
-  if (!identifier(item?.id)) return null;
+  if (!nativeId(item?.id) || (item.turnId !== undefined && item.turnId !== context.turnId)) return null;
   const common = { id: item.id, clientId: identifier(item.clientId) ? item.clientId : null, turnId: identifier(context.turnId) ? context.turnId : null,
-    startedAtMs: timestamp(context.startedAtMs), completedAtMs: timestamp(context.completedAtMs) };
+    startedAtMs: timestamp(context.startedAtMs ?? item.startedAtMs), completedAtMs: timestamp(context.completedAtMs ?? item.completedAtMs) };
   if (item.type === 'agentMessage' && typeof item.text === 'string') return { ...common, role: 'assistant',
     phase: item.phase === 'final_answer' || item.phase === 'commentary' ? item.phase : null,
     content: [{ text: item.text }] };
@@ -153,7 +160,7 @@ function safeItem(item, context = {}) {
 }
 
 function safeTurn(turn) {
-  if (!identifier(turn?.id)) throw error('PROTOCOL', 'Invalid turn identity');
+  if (!nativeId(turn?.id)) throw error('PROTOCOL', 'Invalid turn identity');
   return { id: turn.id, status: TERMINAL.has(turn.status) || turn.status === 'inProgress' ? turn.status : 'unknown',
     startedAt: timestamp(turn.startedAt), completedAt: timestamp(turn.completedAt) };
 }
@@ -175,13 +182,19 @@ class ChatTransport extends EventEmitter {
     if (typeof options.projectRoot !== 'string' || !this.paths.isAbsolute(options.projectRoot) || /[\0\r\n]/.test(options.projectRoot))
       throw error('PROJECT_REQUIRED', 'An explicit absolute project root is required');
     this.root = this.canonical(options.projectRoot);
-    this.pending = new Map(); this.owned = new Set(); this.active = new Map();
+    this.pending = new Map(); this.owned = new Set(); this.active = new Map(); this.freshThreadProjects = new Map();
     for (const entry of options.ownedThreads || []) {
-      if (identifier(entry?.threadId) && typeof entry.projectRoot === 'string' && this.sameRoot(entry.projectRoot)) this.owned.add(entry.threadId);
+      if (nativeId(entry?.threadId) && typeof entry.projectRoot === 'string' && this.sameRoot(entry.projectRoot)) this.owned.add(entry.threadId);
     }
     for (const entry of options.activeTurns || []) {
-      if (this.owned.has(entry?.threadId) && (entry.turnId === null || identifier(entry.turnId)))
+      if (this.owned.has(entry?.threadId) && (entry.turnId === null || nativeId(entry.turnId)))
         this.active.set(entry.threadId, { threadId: entry.threadId, id: entry.turnId, status: TERMINAL.has(entry.status) ? entry.status : 'unknown' });
+    }
+    this.streams = new Map();
+    this.seen = new Map();
+    for (const turn of this.active.values()) this._remember(turn.threadId, turn.id);
+    for (const { threadId, turnId } of options.knownTurns || []) {
+      if (this.owned.has(threadId)) this._remember(threadId, turnId);
     }
     this.sequence = 0; this.child = null; this.connecting = null; this.discovery = null; this.sending = new Set(); this.creating = false;
     this.closed = false; this.ready = false; this.generation = 0; this.authRevision = 0;
@@ -330,7 +343,69 @@ class ChatTransport extends EventEmitter {
     child.on('error', () => fail('PROCESS_ERROR')); child.on('exit', () => fail('PROCESS_EXIT'));
   }
 
+  _remember(threadId, turnId, items = []) {
+    if (!nativeId(turnId)) return;
+    let known = this.seen.get(threadId);
+    if (!known) this.seen.set(threadId, known = { turns: new Set(), items: new Map() });
+    known.turns.add(turnId);
+    for (const item of items) {
+      if (!nativeId(item.id)) continue;
+      if (known.items.has(item.id) && known.items.get(item.id) !== turnId) throw error('TURN_SCOPE');
+      known.items.set(item.id, turnId);
+    }
+  }
+
+  _liveEvent(stream, kind, event) {
+    const { threadId, id } = stream;
+    const turnId = kind === 'turn' ? event.id : event.turnId;
+    const known = this.seen.get(threadId);
+    if (!id) {
+      if (!known?.turns.has(turnId)) stream.early.add(kind, event);
+      return;
+    }
+    const current = this.active.get(threadId);
+    if (current?.id !== id || current.status === 'unknown') return;
+    if (id !== turnId) {
+      // An unexpected start cannot take over our send. An already known
+      // start is just a replay. A new concurrent writer needs reconciliation.
+      if (kind === 'turn' && event.status === 'inProgress' && current.status === 'inProgress' && !known.turns.has(turnId)) {
+        this.active.set(threadId, { ...current, status: 'unknown' });
+        this.streams.delete(threadId);
+        this.emit('turnConflict', { threadId, unresolved: true });
+      }
+      return;
+    }
+    if (kind === 'turn') {
+      if (event.status === 'inProgress' || current.status === event.status) return;
+      if (current.status !== 'inProgress') {
+        this.emit('turnConflict', { threadId, unresolved: false });
+        return;
+      }
+      this.freshThreadProjects.delete(threadId);
+      this.active.set(threadId, event);
+      this.toolCalls.delete(threadId + '/' + id);
+      this.emit('turn', event);
+      return;
+    }
+    const itemId = event.itemId || event.id;
+    const role = kind === 'messageDelta' ? 'assistant' : event.role || 'compaction';
+    const prior = stream.items.get(itemId);
+    if (current.status !== 'inProgress' || (known.items.has(itemId) && known.items.get(itemId) !== id) ||
+        (prior && (prior.role !== role || prior.completed || (kind === 'message' && !event.completed)))) return;
+    if (prior?.startedAtMs != null && event.completedAtMs != null && event.completedAtMs < prior.startedAtMs) return;
+    if (role === 'user' && event.clientId) {
+      const clientItem = stream.clientItems.get(event.clientId);
+      if ((clientItem && clientItem !== itemId) || (prior?.clientId && prior.clientId !== event.clientId)) return;
+      stream.clientItems.set(event.clientId, itemId);
+    }
+    known.items.set(itemId, id);
+    stream.items.set(itemId, { role, clientId: event.clientId, completed: event.completed === true,
+      startedAtMs: prior?.startedAtMs ?? event.startedAtMs });
+    this.emit(kind, event);
+  }
+
   _message(child, message) {
+    if (!child || child !== this.child || this.closed) return;
     if (message.method && message.id !== undefined) {
       if (message.method === 'item/tool/call' && typeof this.options.toolHandler === 'function') {
         this._handleTool(child, message); return;
@@ -343,21 +418,31 @@ class ChatTransport extends EventEmitter {
       const pending = this.pending.get(message.id);
       if (!pending || pending.child !== child) return;
       this.pending.delete(message.id); clearTimeout(pending.timer);
+      if (pending.method === 'turn/start' && (!only(message, ['id', 'result', 'error', 'jsonrpc']) ||
+          (message.jsonrpc !== undefined && message.jsonrpc !== '2.0') ||
+          Object.hasOwn(message, 'result') === Object.hasOwn(message, 'error'))) {
+        pending.reject(error('PROTOCOL', 'Ambiguous turn response', 'unknown'));
+        return;
+      }
       if (message.error) {
-        const failure = remoteError(message.error, pending.mutating);
+        const failure = remoteError(message.error, pending.mutating, pending.method);
         if (failure.code === 'ACCOUNT_CHANGED') {
+          this.freshThreadProjects.clear();
           this.authChanged = true; this.account = { type: null, planType: null };
           this.emit('accountChanged', { paused: true });
         }
         pending.reject(failure);
       }
       else if (Object.hasOwn(message, 'result')) pending.resolve(message.result);
-      else pending.reject(error('PROTOCOL', 'Missing response result', pending.mutating ? 'unknown' : undefined));
+      else pending.reject(rpcDiagnostic(error('PROTOCOL', 'Missing response result', pending.mutating ? 'unknown' : undefined), pending.method));
       return;
     }
     const params = message.params;
     if (message.method === 'account/updated') {
+      this.freshThreadProjects.clear();
       this.authRevision++;
+      this.streams.clear();
+      this.emit('authRevision', this.authRevision);
       if (!this.ready) return;
       this.authChanged = true; this.account = { type: null, planType: null };
       if (this._unresolvedAccountWork()) {
@@ -376,26 +461,27 @@ class ChatTransport extends EventEmitter {
       }
       return;
     }
-    if (!params || !this.owned.has(params.threadId)) return;
-    const common = { threadId: params.threadId, turnId: identifier(params.turnId) ? params.turnId : null };
-    if (message.method === 'item/agentMessage/delta' && identifier(params.itemId) && typeof params.delta === 'string') {
-      this.emit('messageDelta', { ...common, itemId: params.itemId, delta: params.delta });
-    } else if (message.method === 'item/started' || message.method === 'item/completed') {
-      const item = safeItem(params.item, params);
-      if (item) this.emit('message', { ...common, ...item, completed: message.method === 'item/completed' });
-      else if (params.item?.type === 'contextCompaction' && message.method === 'item/completed' && identifier(params.item.id))
-        this.emit('compaction', { ...common, id: params.item.id, completed: true });
-    } else if (message.method === 'turn/started' || message.method === 'turn/completed') {
-      let turn; try { turn = safeTurn(params.turn); } catch { return; }
-      const current = this.active.get(params.threadId);
-      if (message.method === 'turn/completed' && current?.id && current.id !== turn.id) return;
-      const entry = { threadId: params.threadId, ...turn };
-      this.active.set(params.threadId, entry);
-      if (TERMINAL.has(turn.status)) this.toolCalls.delete(`${params.threadId}/${turn.id}`);
-      this.emit('turn', entry);
-    } else if (message.method === 'thread/tokenUsage/updated') {
+    if (!params || !this.owned.has(params.threadId) || this.authChanged || !this.ready) return;
+    const common = { threadId: params.threadId, turnId: nativeId(params.turnId) ? params.turnId : null };
+    // Historic usage is separately accounted for, including recovery snapshots.
+    if (message.method === 'thread/tokenUsage/updated') {
       this.emit('usage', { ...common, last: safeUsage(params.tokenUsage?.last), total: safeUsage(params.tokenUsage?.total),
         modelContextWindow: nonnegative(params.tokenUsage?.modelContextWindow) });
+      return;
+    }
+    const stream = this.streams.get(params.threadId);
+    if (!stream || stream.child !== child || stream.revision !== this.authRevision ||
+        !only(message, ['jsonrpc', 'method', 'params']) || (message.jsonrpc !== undefined && message.jsonrpc !== '2.0') ||
+        !validNotification(message.method, params, stream)) return;
+    if (message.method === 'item/agentMessage/delta') {
+      this._liveEvent(stream, 'messageDelta', { ...common, itemId: params.itemId, delta: params.delta });
+    } else if (message.method === 'item/started' || message.method === 'item/completed') {
+      const item = safeItem(params.item, params);
+      if (item) this._liveEvent(stream, 'message', { ...common, ...item, completed: message.method === 'item/completed' });
+      else if (params.item.type === 'contextCompaction' && message.method === 'item/completed')
+        this._liveEvent(stream, 'compaction', { ...common, id: params.item.id, completed: true });
+    } else {
+      this._liveEvent(stream, 'turn', { threadId: params.threadId, ...safeTurn(params.turn) });
     }
   }
 
@@ -450,11 +536,11 @@ class ChatTransport extends EventEmitter {
     const child = this.child, id = ++this.sequence, mutating = MUTATIONS.has(method);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this._release(child, error('TIMEOUT')), this.timeoutMs);
-      this.pending.set(id, { child, resolve, reject, timer, mutating });
+      this.pending.set(id, { child, resolve, reject, timer, mutating, method });
       this._write(child, { id, method, params }, failure => {
         if (!failure) return;
         const pending = this.pending.get(id);
-        if (pending) { clearTimeout(pending.timer); this.pending.delete(id); reject(error(failure.code, failure.message, mutating ? 'unknown' : undefined)); }
+        if (pending) { clearTimeout(pending.timer); this.pending.delete(id); reject(rpcDiagnostic(error(failure.code, failure.message, mutating ? 'unknown' : undefined), method)); }
       });
     });
   }
@@ -476,7 +562,7 @@ class ChatTransport extends EventEmitter {
     return this.readOwnThread(params.threadId, { ...params, kind: method });
   }
 
-  _own(threadId) { if (!identifier(threadId) || !this.owned.has(threadId)) throw error('THREAD_SCOPE'); }
+  _own(threadId) { if (!nativeId(threadId) || !this.owned.has(threadId)) throw error('THREAD_SCOPE'); }
 
   _unresolvedAccountWork() {
     return this.unknownCreation || [...this.pending.values()].some(value => value.mutating) ||
@@ -559,6 +645,7 @@ class ChatTransport extends EventEmitter {
     const binding = this.desktopProjectBinding ? await this.ensureDesktopProject() : null;
     if (binding && !binding.desktopRegistered) throw error('CHAT_DESKTOP_PROJECT_REQUIRED');
     let result;
+    const creationOwner = { child: this.child, generation: this.generation, authRevision: this.authRevision };
     try { result = await this._rpc('thread/start', { cwd: this.root, approvalPolicy: 'never', sandbox: 'read-only', ephemeral: false, modelProvider: 'openai',
       ...(binding ? { projectId: binding.projectId } : {}),
       ...(developerInstructions !== undefined ? { developerInstructions } : {}), ...(model ? { model } : {}),
@@ -567,13 +654,15 @@ class ChatTransport extends EventEmitter {
       environments: [], config: this.threadConfig(model, effort) }); }
     catch (failure) { if (failure.executionState === 'unknown') this.unknownCreation = true; throw failure; }
     const thread = result?.thread;
-    if (!identifier(thread?.id) || !this.sameRoot(thread.cwd) || binding && thread.projectId !== binding.projectId) { this.unknownCreation = true; throw error('THREAD_SCOPE', 'Created thread could not be verified', 'unknown'); }
+    if (!nativeId(thread?.id) || !this.sameRoot(thread.cwd) || binding && thread.projectId !== binding.projectId) { this.unknownCreation = true; throw error('THREAD_SCOPE', 'Created thread could not be verified', 'unknown'); }
     this.owned.add(thread.id);
     if (title) {
       await this._rpc('thread/name/set', { threadId: thread.id, name: title });
       const confirmed = await this._rpc('thread/read', { threadId: thread.id, includeTurns: false });
       if (confirmed?.thread?.name !== title || !this.sameRoot(confirmed?.thread?.cwd) || binding && confirmed.thread.projectId !== binding.projectId) throw error('TITLE_NOT_CONFIRMED');
     }
+    if (binding && creationOwner.child === this.child && creationOwner.generation === this.generation && creationOwner.authRevision === this.authRevision && !this.authChanged)
+      this.freshThreadProjects.set(thread.id, { ...creationOwner, projectId: binding.projectId });
     return { threadId: thread.id, title: title || null, createdAt: timestamp(thread.createdAt), projectAssigned: typeof thread.projectId === 'string' };
     } finally { this.creating = false; }
   }
@@ -590,14 +679,52 @@ class ChatTransport extends EventEmitter {
       createdAt: timestamp(metadata.thread.createdAt), name: typeof metadata.thread.name === 'string' ? metadata.thread.name : null };
     const page = await this._rpc(kind, { threadId, cursor, limit, sortDirection: 'asc', ...(kind === 'thread/turns/list' ? { itemsView } : {}) });
     if (!Array.isArray(page?.data) || page.data.length > limit || page.nextCursor !== null && page.nextCursor !== undefined && (typeof page.nextCursor !== 'string' || page.nextCursor.length > 8192)) throw error('PROTOCOL');
+    if ((page.threadId !== undefined && page.threadId !== threadId) || page.data.some(entry =>
+        !entry || (entry.threadId !== undefined && entry.threadId !== threadId) ||
+        (Array.isArray(entry.items) && entry.items.some(item => !item ||
+          (item.threadId !== undefined && item.threadId !== threadId) ||
+          (item.turnId !== undefined && item.turnId !== entry.id))))) throw error('THREAD_SCOPE');
+    if (kind === 'thread/turns/list' && page.data.length) this.freshThreadProjects.delete(threadId);
     if (kind === 'thread/turns/list' && itemsView === 'notLoaded' && page.data.some(turn => turn.itemsView !== 'notLoaded' || !Array.isArray(turn.items) || turn.items.length)) throw error('PROTOCOL');
-    return { threadId, data: kind === 'thread/turns/list' ? (itemsView === 'notLoaded' ? page.data.map(turn => ({ ...safeTurn(turn), items: [], fullItems: false })) : sanitizeThreadHistory(page.data)) :
-      page.data.map(entry => safeItem(entry?.item, entry)).filter(Boolean), nextCursor: page.nextCursor || null,
+    const data = kind === 'thread/turns/list' ? (itemsView === 'notLoaded' ? page.data.map(turn => ({ ...safeTurn(turn), items: [], fullItems: false })) : sanitizeThreadHistory(page.data)) :
+      page.data.map(entry => safeItem(entry?.item, entry)).filter(Boolean);
+    if (kind === 'thread/turns/list') {
+      for (const turn of data) this._remember(threadId, turn.id, turn.items);
+    } else for (const item of data) this._remember(threadId, item.turnId, [item]);
+    return { threadId, data, nextCursor: page.nextCursor || null,
       complete: page.nextCursor == null, sourceRecoveryVerified: this.capabilities().ready };
+  }
+
+  async recoverGenerationThread(threadKey, { signal, maxPages = 8 } = {}) {
+    if (!/^[a-f0-9]{64}$/.test(threadKey || '') || !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 8) throw error('THREAD_SCOPE');
+    if (!this.capabilities().ready || !this.ready || !this.child) throw error('SOURCE_NOT_READY');
+    // This restricted lookup is only for a previously recorded maintenance
+    // thread hash. Ignore all titles/previews and never register a near match.
+    for (const archived of [false, true]) {
+      let cursor = null; const visited = new Set();
+      for (let index = 0; index < maxPages; index++) {
+        if (signal?.aborted) throw error('CANCELLED');
+        const page = await this._rpc('thread/list', { cwd: this.root, archived, useStateDbOnly: true, limit: 50, sourceKinds: ['appServer'], ...(cursor ? { cursor } : {}) });
+        if (!Array.isArray(page?.data) || page.data.length > 50) throw error('PROTOCOL');
+        const matches = page.data.filter(thread => identifier(thread?.id) && this.sameRoot(thread.cwd) && createHash('sha256').update(thread.id).digest('hex') === threadKey);
+        if (matches.length > 1) throw error('THREAD_SCOPE');
+        if (matches.length === 1) {
+          const threadId = matches[0].id, observed = await this._rpc('thread/read', { threadId, includeTurns: false });
+          if (observed?.thread?.id !== threadId || !this.sameRoot(observed.thread.cwd)) throw error('THREAD_SCOPE');
+          this.owned.add(threadId); return threadId;
+        }
+        if (!page.nextCursor) break;
+        if (typeof page.nextCursor !== 'string' || page.nextCursor.length > 8192 || visited.has(page.nextCursor)) throw error('CURSOR_LOOP');
+        visited.add(page.nextCursor); cursor = page.nextCursor;
+        if (index === maxPages - 1) throw error('PAGE_LIMIT');
+      }
+    }
+    throw error('TERMINAL_NOT_CONFIRMED');
   }
 
   async resumeThread(threadId, { developerInstructions, model, effort, baseInstructions } = {}) {
     this._own(threadId);
+    this.freshThreadProjects.delete(threadId);
     if (developerInstructions !== undefined && (typeof developerInstructions !== 'string' || Buffer.byteLength(developerInstructions, 'utf8') > 256 * 1024)) throw error('INVALID_INPUT');
     if (model !== undefined && !identifier(model) || effort !== undefined && !identifier(effort) || baseInstructions !== undefined && (typeof baseInstructions !== 'string' || Buffer.byteLength(baseInstructions) > 32768)) throw error('INVALID_INPUT');
     await this._allowMutation();
@@ -630,28 +757,66 @@ class ChatTransport extends EventEmitter {
     if (previous && !TERMINAL.has(previous.status)) throw error(previous.status === 'unknown' ? 'UNKNOWN_EXECUTION' : 'TURN_ACTIVE');
     this.sending.add(threadId);
     try {
-    await this._allowMutation();
-    if (this.desktopProjectBinding) await this.assignDesktopProject(threadId);
-    this._beforeDispatch(threadId, clientMessageId, 'send');
-    this.active.set(threadId, { threadId, id: null, status: 'unknown' });
-    try {
-      const result = await this._rpc('turn/start', { threadId, cwd: this.root, input,
-        approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }, summary: 'none',
-        ...(clientMessageId ? { clientUserMessageId: clientMessageId } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
-        ...(extra ? { additionalContext: extra } : {}), ...(outputSchema ? { outputSchema } : {}) });
-      const turn = safeTurn(result?.turn), observed = this.active.get(threadId);
-      if (observed?.id !== turn.id || !TERMINAL.has(observed.status)) this.active.set(threadId, { threadId, ...turn });
-      return { threadId, ...this.active.get(threadId) };
-    } catch (failure) {
-      const executionState = failure.executionState || 'unknown';
-      // _beforeDispatch marks the native turn unknown before writing the RPC.
-      // A classified pre-dispatch rejection did not create a turn; restore the
-      // prior terminal observation so the same draft can be retried safely.
-      if (executionState === 'not-executed' && ['ACCOUNT_CHANGED', 'THREAD_WRITER_CONFLICT', 'THREAD_NOT_LOADED'].includes(failure.code)) {
-        if (previous) this.active.set(threadId, previous); else this.active.delete(threadId);
+      const child = this.child, revision = this.authRevision;
+      await this._allowMutation();
+      if (this.desktopProjectBinding) {
+        try {
+          const binding = await this.ensureDesktopProject(), fresh = this.freshThreadProjects.get(threadId);
+          // A just-created thread already has a verified project in its native
+          // start receipt. Before its first turn the native server may not yet
+          // have a rollout to service thread/read or metadata/update.
+          if (!fresh || fresh.child !== this.child || fresh.generation !== this.generation || fresh.authRevision !== this.authRevision || fresh.projectId !== binding.projectId) await this.assignDesktopProject(threadId);
+        } catch (failure) {
+          // Project metadata work cannot have sent this turn. Do not inherit a
+          // metadata RPC's unknown mutation state as a paid turn's state.
+          throw rpcDiagnostic(error(failure.code || 'CHAT_DESKTOP_PROJECT_NOT_CONFIRMED', 'Native project verification failed before turn dispatch', 'not-executed'), failure.rpcMethod, failure.nativeCode);
+        }
       }
-      throw error(failure.code || 'SEND_FAILED', executionState === 'not-executed' ? failure.message : 'Turn execution must be reconciled before another send', executionState);
-    }
+      if (!this.ready || !child || this.child !== child || this.authChanged || this.authRevision !== revision ||
+          this.active.get(threadId) !== previous) throw error('TURN_SCOPE');
+      this._beforeDispatch(threadId, clientMessageId, 'send');
+      this._remember(threadId, previous?.id);
+      const pending = { threadId, id: null, status: 'unknown' };
+      const stream = { threadId, child, revision, sentAt: Date.now(), clientId: clientMessageId,
+        clients: new Set([clientMessageId]), clientItems: new Map(), items: new Map(), early: new PendingEvents() };
+      this.streams.set(threadId, stream);
+      this.active.set(threadId, pending);
+      try {
+        const result = await this._rpc('turn/start', { threadId, cwd: this.root, input,
+          approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false }, summary: 'none',
+          ...(clientMessageId ? { clientUserMessageId: clientMessageId } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+          ...(extra ? { additionalContext: extra } : {}), ...(outputSchema ? { outputSchema } : {}) });
+        this.freshThreadProjects.delete(threadId);
+        if (this.streams.get(threadId) !== stream || this.child !== stream.child || !this.ready || this.closed ||
+            this.authChanged || this.authRevision !== stream.revision || this.active.get(threadId) !== pending ||
+            !validTurn(result, stream) || this.seen.get(threadId)?.turns.has(result.turn.id) || stream.early.overflow ||
+            !consistentStart(stream.early.events, result.turn))
+          throw error('TURN_SCOPE', 'Unverified turn acknowledgement', 'unknown');
+        const turn = safeTurn(result.turn);
+        this._remember(threadId, turn.id);
+        stream.id = turn.id;
+        // A terminal notification may race ahead of a valid in-progress
+        // acknowledgement. Only matching, ordered events can finish this turn.
+        const early = stream.early.events;
+        delete stream.early;
+        this.active.set(threadId, { threadId, ...turn, status: 'inProgress' });
+        for (const [kind, event] of early) {
+          if ((kind === 'turn' ? event.id : event.turnId) === turn.id) this._liveEvent(stream, kind, event);
+        }
+        if (TERMINAL.has(turn.status)) this.active.set(threadId, { threadId, ...turn });
+        return { ...this.active.get(threadId) };
+      } catch (failure) {
+        const executionState = failure.executionState || 'unknown';
+        if (this.streams.get(threadId) === stream) this.streams.delete(threadId);
+        if (executionState === 'unknown') this.active.set(threadId, pending);
+        // _beforeDispatch marks the native turn unknown before writing the RPC.
+        // A classified pre-dispatch rejection did not create a turn; restore the
+        // prior terminal observation so the same draft can be retried safely.
+        if (executionState === 'not-executed' && ['ACCOUNT_CHANGED', 'THREAD_WRITER_CONFLICT', 'THREAD_NOT_LOADED'].includes(failure.code)) {
+          if (previous) this.active.set(threadId, previous); else this.active.delete(threadId);
+        }
+        throw rpcDiagnostic(error(failure.code || 'SEND_FAILED', executionState === 'not-executed' ? failure.message : 'Turn execution must be reconciled before another send', executionState), failure.rpcMethod, failure.nativeCode);
+      }
     } finally { this.sending.delete(threadId); }
   }
 
@@ -684,15 +849,18 @@ class ChatTransport extends EventEmitter {
       const current = this.active.get(threadId);
       if (!current || current.id !== expectedTurnId || current.status !== 'inProgress') throw error('TURN_SCOPE');
       this._beforeDispatch(threadId, clientMessageId, 'steer');
+      const stream = this.streams.get(threadId);
+      if (clientMessageId) stream?.clients.add(clientMessageId);
       try {
         await this._rpc('turn/steer', { threadId, expectedTurnId, input,
           ...(clientMessageId ? { clientUserMessageId: clientMessageId } : {}), ...(extra ? { additionalContext: extra } : {}) });
         return { threadId, turnId: expectedTurnId, delivery: 'steer', acknowledged: true };
       } catch (failure) {
+        if (clientMessageId) stream?.clients.delete(clientMessageId);
         this.active.set(threadId, { ...current, status: 'unknown' });
         const executionState = failure.executionState || 'unknown';
         if (executionState === 'not-executed' && ['ACCOUNT_CHANGED', 'THREAD_WRITER_CONFLICT', 'THREAD_NOT_LOADED'].includes(failure.code)) this.active.set(threadId, current);
-        throw error(failure.code || 'STEER_FAILED', executionState === 'not-executed' ? failure.message : 'Steered input must be reconciled before another send', executionState);
+        throw rpcDiagnostic(error(failure.code || 'STEER_FAILED', executionState === 'not-executed' ? failure.message : 'Steered input must be reconciled before another send', executionState), failure.rpcMethod, failure.nativeCode);
       }
     } finally { this.sending.delete(threadId); }
   }
@@ -726,10 +894,12 @@ class ChatTransport extends EventEmitter {
 
   _release(child, failure) {
     if (!child || this.child !== child) return;
+    this.freshThreadProjects.clear();
     this.child = null; this.ready = false;
+    this.streams.clear();
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer); this.pending.delete(id);
-      pending.reject(error(failure.code || 'DISCONNECTED', 'Codex connection unavailable', pending.mutating ? 'unknown' : undefined));
+      pending.reject(rpcDiagnostic(error(failure.code || 'DISCONNECTED', 'Codex connection unavailable', pending.mutating ? 'unknown' : undefined), pending.method));
     }
     for (const [threadId, turn] of this.active) if (!TERMINAL.has(turn.status)) this.active.set(threadId, { ...turn, status: 'unknown' });
     try { child.stdin.destroy(); } catch {} try { child.kill(); } catch {}
@@ -737,9 +907,10 @@ class ChatTransport extends EventEmitter {
   }
 
   close() {
+    this.freshThreadProjects.clear();
     this.closed = true; this.generation++; this.discovery?.abort();
     this._release(this.child, error('CLOSED')); this.connecting = null;
   }
 }
 
-module.exports = { ChatTransport, capabilityReport, sanitizeThreadHistory, inlineImage, RECOVERY_SCENARIOS, DISABLED_FEATURES, READ_TOOLS, prepareInput };
+module.exports = { ChatTransport, capabilityReport, sanitizeThreadHistory, inlineImage, RECOVERY_SCENARIOS, DISABLED_FEATURES, READ_TOOLS, prepareInput, rpcDiagnostic };

@@ -99,6 +99,12 @@
   }
   register({
     '显示女仆 · Ctrl+Alt+M': 'Show companion · Ctrl+Alt+M',
+    '本次显示桌宠聊天进度': 'Show companion chat progress this session',
+    '聊天恢复信息保存失败。请检查项目目录的可写权限和可用空间，然后重试退出。': 'Chat recovery data could not be saved. Check project folder permissions and free space, then try quitting again.',
+    '桌宠聊天进度 · Ctrl+Alt+J 关闭': 'Companion chat progress · Ctrl+Alt+J to turn off',
+    '桌宠聊天进度（快捷键被占用）': 'Companion chat progress (shortcut unavailable)',
+    '桌宠 · 处理中': 'Chat · Working', '桌宠 · 正在回复': 'Chat · Replying',
+    '桌宠 · 已回复': 'Chat · Replied', '桌宠 · 已停止': 'Chat · Stopped', '桌宠 · 回复失败': 'Chat · Failed',
     '刷新额度': 'Refresh quota', '切换形象': 'Change character', '设置': 'Settings',
     '鼠标穿透 · Ctrl+Alt+Shift+M': 'Click-through · Ctrl+Alt+Shift+M',
     '始终置顶': 'Always on top', '仅在 Codex 窗口内显示': 'Show only inside the Codex window',
@@ -153,6 +159,7 @@
     '未知文件': 'Unknown file', '未找到该形象。': 'Character not found.', '内置形象不能删除，可以随时切换。': 'Built-in characters cannot be removed. You can switch characters at any time.',
     '形象文件路径不安全，未删除任何文件。': 'The character file path is unsafe. No files were deleted.',
     '账号记录文件不可用，已保留原文件。': 'The account record is unavailable. The original file has been preserved.',
+    '未找到 Codex CLI，请先安装并登录 Codex，或用 CODEX_MAID_CODEX_PATH 指定 codex 的完整路径。': 'Codex CLI was not found. Install and sign in to Codex, or set CODEX_MAID_CODEX_PATH to the full path of your codex executable.',
     '未找到 Codex CLI，请先安装并登录 Codex，或用 CODEX_MAID_CODEX_PATH 指定 codex.exe。': 'Codex CLI was not found. Install and sign in to Codex, or set CODEX_MAID_CODEX_PATH to your Codex executable.',
     '额度连接已关闭。': 'The quota connection is closed.', '读取 Codex 额度超时，请稍后刷新。': 'Reading Codex quota timed out. Please refresh in a moment.',
     '无法读取设置，原文件已保留。请检查文件权限后重试。': 'Settings could not be read. The original file has been preserved. Check its permissions and try again.',

@@ -4,6 +4,8 @@
 
 Security fixes target the latest published release and the active development branch. Update to the latest release before reporting a problem when practical.
 
+The published v0.5.14 installers were built before the dependency refresh in the current source maintenance tree. The source tree now carries Electron 44.10.0 and the updated local semantic runtime; those fixes are not part of a published installer until a new GitHub Release is created.
+
 ## Report a vulnerability privately
 
 Use this repository's **Security → Report a vulnerability** entry to submit a private vulnerability report:

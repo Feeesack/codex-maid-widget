@@ -105,7 +105,7 @@ async function harness(variant, options = {}) {
     './interaction-sound-catalog.js': load('interaction-sound-catalog.js') });
   let registryModule, alarmModule;
   function ledgerModule() {
-    registryModule ||= load('account-registry.cjs', { 'node:fs': isolatedFs, 'node:path': path,
+    registryModule ||= load('account-registry.cjs', { './quota-window.js': load('quota-window.js', {}), 'node:fs': isolatedFs, 'node:path': path,
       'node:crypto': { randomUUID: () => 'synthetic-' + ++sequence } });
     return registryModule;
   }
@@ -196,6 +196,15 @@ async function harness(variant, options = {}) {
       get(id) { return id === character.id ? character : undefined; } list() { return [character]; }
     } },
     './codex-data.cjs': { CodexDataSource: class { constructor() { return source; } } },
+    // Never create a browser session, look up a data directory or issue a
+    // network request from the quota lifecycle fixture.
+    './ip-purity-reader.cjs': { IpPurityReader: class {} },
+    './ip-purity.cjs': { IpPurity: class {
+      setEnabled() {}
+      snapshot() { return { status: 'idle' }; }
+      publicStatus() { return { status: 'idle', hasResult: false }; }
+      close() {}
+    } },
     // These tests exercise account startup, so the public forecast provider is
     // deliberately inert. It records lifecycle calls without reading a cache,
     // consulting a host data-home helper or invoking even the mocked transport.

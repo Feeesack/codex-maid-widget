@@ -22,12 +22,18 @@ function productionClosure(root){
   for(const name of Object.keys(app.dependencies||{}).sort())visit(name,root);
   return [...entries.values()].sort((a,b)=>a.relative.localeCompare(b.relative));
 }
-function copyPackage(source,target){
+function copyPackage(source,target,{linuxOnnxArch,napiVersions}={}){
   fs.cpSync(source,target,{recursive:true,errorOnExist:false,force:false,filter:file=>{
     if(fs.lstatSync(file).isSymbolicLink())throw new Error('Link in production dependency');
     if(file===source)return true;
     const relative=path.relative(source,file),parts=relative.split(path.sep),name=parts.at(-1)||'';
     if(parts.some(part=>part==='node_modules'||part==='.git'))return false;
+    // ONNX ships every native target in one package. Keep just the tested
+    // glibc runtime in Ubuntu packages, retaining shared JS and notices.
+    if(linuxOnnxArch && parts[0]==='bin' && /^napi-v\d+$/.test(parts[1])){
+      if(!napiVersions.some(version=>parts[1]==='napi-v'+version))return false;
+      if((parts[2] && parts[2]!=='linux') || (parts[3] && parts[3]!==linuxOnnxArch))return false;
+    }
     // Type maps are development metadata and can push an otherwise valid
     // localized install over Windows' legacy path limit. Runtime JavaScript
     // and package notices remain; source maps are never loaded by the app.
@@ -37,9 +43,18 @@ function copyPackage(source,target){
 }
 function validateNativeTargets(dependencies,platform,arch){
   const onnx=dependencies.find(entry=>entry.manifest.name==='onnxruntime-node');if(!onnx)return;
+  // ONNX 1.30 moved its binding from napi-v3 to napi-v6. Resolve the
+  // installed package's declared layout rather than pinning an ABI directory
+  // or accepting an unrelated leftover binary from a previous installation.
+  const versions=onnx.manifest.binary?.napi_versions;
+  if(!Array.isArray(versions)||!versions.length||versions.some(version=>!Number.isSafeInteger(version)||version<1))throw new Error('ONNX package does not declare valid N-API binding versions');
   const architectures=arch==='universal'?['arm64','x64']:[arch];
   for(const target of architectures){
-    if(!fs.existsSync(path.join(onnx.source,'bin','napi-v3',platform,target,'onnxruntime_binding.node')))throw new Error('Missing target ONNX CPU runtime: '+platform+'/'+target);
+    const available=versions.some(version=>{
+      const binding=path.join(onnx.source,'bin','napi-v'+version,platform,target,'onnxruntime_binding.node');
+      return fs.existsSync(binding)&&fs.lstatSync(binding).isFile();
+    });
+    if(!available)throw new Error('Missing target ONNX CPU runtime: '+platform+'/'+target);
     if(!dependencies.some(entry=>entry.manifest.name==='@img/sharp-'+platform+'-'+target))throw new Error('Missing target Sharp runtime; install production dependencies for '+platform+'/'+target);
   }
 }
@@ -53,7 +68,10 @@ function stageRuntimeResources({root,resources,platform=process.platform,arch=pr
   for(const entry of dependencies){
     const packageArch = entry.manifest.name.match(/(?:sharp|sharp-libvips)-darwin-(arm64|x64)$/)?.[1];
     if(targetArch && packageArch && packageArch !== targetArch) continue;
-    copyPackage(entry.source,path.join(resources,'node_modules',entry.relative));
+    copyPackage(entry.source,path.join(resources,'node_modules',entry.relative),{
+      napiVersions:entry.manifest.binary?.napi_versions,
+      linuxOnnxArch:platform==='linux' && entry.manifest.name==='onnxruntime-node' ? targetArch : null,
+    });
     packages.push({name:entry.manifest.name,version:entry.manifest.version,license:entry.manifest.license||'See package notices',path:'node_modules/'+entry.relative.replaceAll('\\','/')});
   }
   const model=path.join(root,'resources','chat-semantic');

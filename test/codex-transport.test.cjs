@@ -43,6 +43,18 @@ for (const variant of ['..', '../macos']) {
     assert.equal(h.spawned, 1);
   });
 
+  test(variant + ': quota overrides remain separate arguments through a Windows cmd shim', async t => {
+    const codexPath = 'E:\\工具 & CLI\\codex.cmd';
+    const env = { ComSpec: 'F:\\System\\cmd.exe', CODEX_HOME: 'E:\\隔离 数据' };
+    const h = fixture({ server: { codexPath, env } });
+    t.after(() => h.server.close());
+    await h.server.connect();
+    const shim = codexCommandInvocation(h.launch.file, h.launch.args, { platform: 'win32', env: h.launch.settings.env });
+    assert.equal(shim.file, env.ComSpec);
+    assert.equal(shim.args[3], '""E:\\工具 & CLI\\codex.cmd" "app-server" "--listen" "stdio://" "-c" "analytics.enabled=false" "-c" "features.plugins=false""');
+    assert.deepEqual(h.launch.settings.env, env);
+  });
+
   test(`${variant}: cmd shims use the supplied command processor and safely quote spaces, Unicode and ampersands`, () => {
     const executable = 'E:\\Fixture & 用户\\codex.cmd', args = ['plugin', 'marketplace', 'add', 'F:\\插件 & Data', '--json'];
     const value = codexCommandInvocation(executable, args, { platform: 'win32', env: { comspec: 'D:\\Windows\\System32\\cmd.exe' } });

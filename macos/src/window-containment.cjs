@@ -63,6 +63,7 @@ class WindowContainmentController {
     this.lastBounds = null;
     this.top = null;
     this.ownerId = null;
+    this.ownerPid = null;
     this.ownerReady = true;
     this.ownerError = false;
     this.placementError = false;
@@ -88,6 +89,11 @@ class WindowContainmentController {
       this.setTop(false);
       this.setVisible(false);
     } else {
+      // A bubble resize can adjust the saved desktop corner while we are
+      // inside a host. Consume that desktop position only on detach.
+      if (this.standalone && Number.isFinite(position?.x) && Number.isFinite(position?.y)) {
+        this.standalone.position = { x: Math.round(position.x), y: Math.round(position.y) };
+      }
       this.restorePending = true;
       this.setVisible(false);
       // Even a first native query can still be pending. A mode transition
@@ -113,7 +119,8 @@ class WindowContainmentController {
     this.snapshot = {
       known, supported: snapshot?.supported !== false, foreground: snapshot?.foreground, embedded: snapshot?.embedded === true,
       host: host && (typeof host.id === 'string' || typeof host.id === 'number') && String(host.id).length ? {
-        id: String(host.id), clientBounds: innerRectangle(host.clientBounds),
+        id: String(host.id), pid: Number.isSafeInteger(host.pid) && host.pid > 0 ? host.pid : null,
+        clientBounds: innerRectangle(host.clientBounds),
         visible: host.visible === true, minimized: host.minimized !== false,
         onCurrentDesktop: host.onCurrentDesktop === true, cloaked: host.cloaked === true, modal: host.modal === true,
       } : null,
@@ -177,9 +184,11 @@ class WindowContainmentController {
     this.callbacks.setAlwaysOnTop?.(value);
   }
   changeOwner(host, force = false) {
-    const id = host?.id || null;
-    if (!force && id === this.ownerId && !this.ownerError) return;
+    const id = host?.id || null, pid = host?.pid ?? null;
+    // A reused window ID may now belong to another process.
+    if (!force && id === this.ownerId && pid === this.ownerPid && !this.ownerError) return;
     this.ownerId = id;
+    this.ownerPid = pid;
     this.ownerError = false;
     this.placementError = false;
     this.ownerReady = false;

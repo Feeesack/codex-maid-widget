@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="354" height="246" viewBox="0 0 354 246">
+  <defs>
+    <mask id="interior" maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="0" y="0" width="354" height="246" style="mask-type:luminance">
+      <path transform="translate(354 0) scale(-1 1)" d="M177 5 C272.6 5 350 55.1 350 117 C350 178.9 272.6 229 177 229 C169.2 229 161.5 228.7 154 228 C151.8 228 152.2 232.3 147.7 236.8 C139.8 245.8 114.6 243.9 109.4 230.7 C107.8 226.8 109.7 221.9 105.3 220.6 C45.5 203 4 163.2 4 117 C4 55.1 81.4 5 177 5 Z" fill="white" stroke="black" stroke-width="6" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <rect width="354" height="246" fill="white" mask="url(#interior)"/>
+</svg>

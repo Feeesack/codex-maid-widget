@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Codex Maid Widget
+Name[zh_CN]=Codex 女仆挂件
+Comment=See Codex quota and local usage on your desktop
+Comment[zh_CN]=在桌面查看 Codex 额度与本机用量
+Exec=/usr/bin/codex-maid-widget
+TryExec=/usr/bin/codex-maid-widget
+Icon=io.github.feeesack.CodexMaidWidget
+Terminal=false
+Categories=Utility;
+StartupWMClass=io.github.feeesack.CodexMaidWidget
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Settings
+Name[zh_CN]=设置
+Exec=/usr/bin/codex-maid-widget --settings

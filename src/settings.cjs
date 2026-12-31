@@ -25,7 +25,7 @@ const DEFAULTS = Object.freeze({
   chatModel: 'gpt-6.1-sol',
   chatReasoningEffort: 'medium',
   sizeBaseline: 2,
-  scale: 1, opacity: 1, alwaysOnTop: true, clickThrough: false, sound: true, interactionSound: defaultInteractionSound, accountResetAlerts: true,
+  scale: 1, bubbleScale: 1, opacity: 1, alwaysOnTop: true, clickThrough: false, sound: true, interactionSound: defaultInteractionSound, accountResetAlerts: true,
   autoStart: false, followCodex: true, stayInCodexWindow: false, peekAtCorners: false, showBubble: true, autoHideSeconds: 5, refreshSeconds: 60,
   peekSidePercent: 100, peekBottomPercent: 50,
   bucketId: '', mode: 'quota', characterPath: '', activeCharacterId: 'frost-glass-cheek', position: null, mirror: false,
@@ -42,7 +42,7 @@ const DEFAULTS = Object.freeze({
     '还不睡？睡前还得给 Codex 留作业是吧。',
   ],
 });
-const MODES = ['quota', 'conversation', 'accounts', 'today', 'week', 'lastTurn', 'phrase', 'resetForecast'];
+const MODES = ['quota', 'conversation', 'accounts', 'today', 'week', 'lastTurn', 'phrase', 'resetForecast', 'ipPurity'];
 function clamp(value, min, max, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
 }
@@ -56,6 +56,10 @@ function sanitize(input = {}) {
     if (typeof input[key] === 'boolean') s[key] = input[key];
   }
   s.scale = clamp(input.scale, 0.6, 1.6, DEFAULTS.scale);
+  s.bubbleScale = clamp(input.bubbleScale, 0.8, 1.4, DEFAULTS.bubbleScale);
+  // The host can face the opposite direction from the saved desktop.
+  // Keep the desktop orientation only while its position is parked.
+  if (s.stayInCodexWindow) s.desktopMirror = typeof input.desktopMirror === 'boolean' ? input.desktopMirror : s.mirror;
   s.peekSidePercent = Math.round(clamp(input.peekSidePercent, 0, 200, DEFAULTS.peekSidePercent));
   s.peekBottomPercent = Math.round(clamp(input.peekBottomPercent, 0, 200, DEFAULTS.peekBottomPercent));
   s.opacity = clamp(input.opacity, 0.35, 1, DEFAULTS.opacity);
@@ -100,9 +104,40 @@ function readSettings(file) {
     return sanitize(input);
   } catch { return sanitize(); }
 }
-function widgetDimensions(scale = DEFAULTS.scale) {
-  const value = clamp(scale, 0.6, 1.6, DEFAULTS.scale);
-  return { width: Math.round(228 * value), height: Math.round(288 * value) };
+// The companion and controls need the full 380 × 480 design surface.
+// A smaller bubble uses its existing space. A larger one grows inward
+// from the companion side (left when mirrored) and up from the bottom.
+const BUBBLE_CANVAS_WIDTH = 380;
+const BUBBLE_CANVAS_HEIGHT = 480;
+const BUBBLE_WIDTH = 354;
+const BUBBLE_HEIGHT = 246;
+function bubbleCanvasWidth(bubbleScale = DEFAULTS.bubbleScale) {
+  const value = clamp(bubbleScale, 0.8, 1.4, DEFAULTS.bubbleScale);
+  return BUBBLE_CANVAS_WIDTH + Math.round(BUBBLE_WIDTH * Math.max(0, value - 1));
+}
+function bubbleCanvasHeight(bubbleScale = DEFAULTS.bubbleScale) {
+  const value = clamp(bubbleScale, 0.8, 1.4, DEFAULTS.bubbleScale);
+  return BUBBLE_CANVAS_HEIGHT + Math.round(BUBBLE_HEIGHT * Math.max(0, value - 1));
+}
+function bubbleLayout(scale = DEFAULTS.scale, bubbleScale = DEFAULTS.bubbleScale, area = null) {
+  let factor = 0.6 * clamp(scale, 0.6, 1.6, DEFAULTS.scale);
+  let value = clamp(bubbleScale, 0.8, 1.4, DEFAULTS.bubbleScale);
+  // Fit the desktop only. Keep the preferred companion and give the bubble
+  // as much extra room as fits. Never write these temporary limits to disk.
+  if (Number.isFinite(area?.width) && Number.isFinite(area?.height) && area.width >= 1 && area.height >= 1) {
+    const width = Math.floor(area.width), height = Math.floor(area.height);
+    if (Math.round(bubbleCanvasWidth(value) * factor) > width || Math.round(bubbleCanvasHeight(value) * factor) > height) {
+      factor = Math.min(factor, width / BUBBLE_CANVAS_WIDTH, height / BUBBLE_CANVAS_HEIGHT);
+      const extraX = (Math.floor(width / factor) - BUBBLE_CANVAS_WIDTH) / BUBBLE_WIDTH;
+      const extraY = (Math.floor(height / factor) - BUBBLE_CANVAS_HEIGHT) / BUBBLE_HEIGHT;
+      value = Math.min(value, 1 + Math.max(0, Math.min(extraX, extraY)));
+    }
+  }
+  return { factor, bubbleScale: value, width: bubbleCanvasWidth(value), height: bubbleCanvasHeight(value) };
+}
+function widgetDimensions(scale, bubbleScale, area) {
+  const { width, height, factor } = bubbleLayout(scale, bubbleScale, area);
+  return { width: Math.max(1, Math.round(width * factor)), height: Math.max(1, Math.round(height * factor)) };
 }
 function writeSettings(file, settings) {
   let original;
@@ -136,8 +171,8 @@ function snapBounds(bounds, area, threshold = 32) {
   const p = constrainPosition(bounds, area);
   const left = p.x - area.x, right = area.x + area.width - (p.x + bounds.width);
   if (area.y + area.height - (p.y + bounds.height) < threshold && Math.min(left, right) < threshold) {
-    p.x = left < right ? area.x : area.x + area.width - bounds.width;
-    p.y = area.y + area.height - bounds.height;
+    p.x = left < right ? area.x : Math.max(area.x, area.x + area.width - bounds.width);
+    p.y = Math.max(area.y, area.y + area.height - bounds.height);
   }
   return { ...p, mirror: mirrorForBounds({ ...bounds, ...p }, area) };
 }
@@ -148,7 +183,7 @@ function bottomCorner(bounds, area, tolerance = 2) {
 }
 function cornerPeekOffset(corner, size, settings = {}) {
   if (corner !== 'left' && corner !== 'right') return { x: 0, y: 0 };
-  const scale = size.width / 380;
+  const scale = size.width / bubbleCanvasWidth(settings?.bubbleScale);
   const side = Math.round(clamp(settings?.peekSidePercent, 0, 200, DEFAULTS.peekSidePercent)) / 100;
   const bottom = Math.round(clamp(settings?.peekBottomPercent, 0, 200, DEFAULTS.peekBottomPercent)) / 100;
   return { x: side === 0 ? 0 : (corner === 'left' ? -48 : 48) * scale * side, y: 56 * scale * bottom };
@@ -159,8 +194,12 @@ function projectVisualBounds(visualBounds, area) {
   const bounds = { ...constrainPosition(visualBounds, area), width: visualBounds.width, height: visualBounds.height };
   return { bounds, offset: { x: visualBounds.x - bounds.x, y: visualBounds.y - bounds.y } };
 }
-function mirrorForBounds(bounds, area) {
-  // Use the fixed surface centre, independent of mirrored artwork/bubble layout.
-  return bounds.x + bounds.width / 2 < area.x + area.width / 2;
+function mirrorForBounds(bounds, area, settings) {
+  if (bounds.width === area.width && typeof settings?.mirror === 'boolean') return settings.mirror;
+  // Extra room for a large bubble must not flip the companion near the
+  // centre of the display. Use its original canvas for the decision.
+  const extra = settings?.bubbleScale > 1 ? Math.max(0, bounds.width - widgetDimensions(settings.scale).width) : 0;
+  const centre = bounds.x + (bounds.width - extra) / 2 + (settings?.mirror ? 0 : extra);
+  return centre < area.x + area.width / 2;
 }
-module.exports = { DEFAULTS, sanitize, readSettings, writeSettings, widgetDimensions, constrainPosition, snapBounds, mirrorForBounds, bottomCorner, cornerPeekOffset, projectVisualBounds };
+module.exports = { DEFAULTS, sanitize, readSettings, writeSettings, widgetDimensions, bubbleLayout, bubbleCanvasWidth, bubbleCanvasHeight, BUBBLE_CANVAS_WIDTH, BUBBLE_CANVAS_HEIGHT, constrainPosition, snapBounds, mirrorForBounds, bottomCorner, cornerPeekOffset, projectVisualBounds };

@@ -33,6 +33,27 @@ test('new saved exclusions invalidate original hits immediately without rebuildi
   const result = await f.history.searchRecords('咖啡', f.history.beginTurn()); assert.equal(result.cards.length, 0);
 });
 
+for (const legacy of [false, true]) test(`${legacy ? 'receipt-proven legacy' : 'ordinary'} chat revisions preserve current memory and original-source retrieval`, async t => {
+  const f = fixture(t, '咖啡偏好仍有原文依据');
+  f.memory.resolveSource = () => ({ verified: true, originalTurnId: 'turn-source', eventId: 'event-source', complete: true });
+  const apply = (taskId, content) => f.memory.commitCheckpoint({ taskId, operationWatermark: f.memory.getState().operationWatermark, baseVersions: { userView: f.memory.getModule('userView').version }, sourceWatermark: 'source', patches: [{ module: 'userView', action: 'upsert', automatic: true, originalTurnId: 'turn-source', payload: { entry: { id: 'V-chat-revision', kind: 'preference', certainty: 'tentative', content, sources: [{ type: 'chat', conversationId: f.conversation.conversationId, messageId: 'M1' }] } } }] });
+  apply('CP-source-first', '咖啡方面的初步观察。');
+  const invalidate = f.memory._invalidate;
+  if (legacy) f.memory._invalidate = function(snapshot, ref, operation) { invalidate.call(this, snapshot, ref, operation, 'source'); delete snapshot.exclusions.at(-1).sourceProtection; };
+  apply('CP-source-second', '咖啡方面仍保留情境和不确定性。');
+  f.memory._invalidate = invalidate;
+  assert.equal(f.memory.filterEvidence('V-chat-revision@1').allowed, false);
+  assert.equal(f.memory.filterEvidence('V-chat-revision@2').allowed, true);
+  const sourceRef = `${f.conversation.conversationId}/M1/P01`;
+  assert.equal(f.history._sourceRefsEffective([sourceRef]), true);
+  await f.history.rebuildIndex();
+  const result = await f.history.searchRecords('咖啡', f.history.beginTurn());
+  assert.ok(result.cards.some(card => card.ref.startsWith(`${f.conversation.conversationId}/M1`)));
+  f.memory.save({ module: 'userView', operationId: 'OP-source-withdraw', baseVersion: f.memory.getModule('userView').version, action: 'withdraw', payload: { id: 'V-chat-revision' } });
+  assert.equal(f.history._sourceRefsEffective([sourceRef]), false);
+  assert.equal((await f.history.searchRecords('咖啡', f.history.beginTurn())).cards.length, 0);
+});
+
 test('large first messages return a bounded excerpt and cannot trap pagination at the same offset',async t=>{
  const f=fixture(t,'原文🙂'.repeat(40000)); const page=await f.history.readConversation({conversationId:f.conversation.conversationId});
  assert.equal(page.messages.length,1); assert.equal(page.messages[0].partial,true); assert.equal(page.total,1); assert.ok(Buffer.byteLength(JSON.stringify(page))<256*1024);

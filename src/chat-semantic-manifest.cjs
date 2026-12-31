@@ -3,7 +3,7 @@
 module.exports = Object.freeze({
   schema: 1, model: 'Xenova/multilingual-e5-small', revision: '761b726dd34fb83930e26aab4e9ac3899aa1fa78',
   upstream: 'intfloat/multilingual-e5-small', upstreamRevision: '614241f622f53c4eeff9890bdc4f31cfecc418b3',
-  license: 'MIT', licenseFile: 'licenses/multilingual-e5-MIT.txt', source: 'https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78', runtime: '@huggingface/transformers', runtimeVersion: '3.8.1', onnxRuntimeVersion: '1.21.0',
+  license: 'MIT', licenseFile: 'licenses/multilingual-e5-MIT.txt', source: 'https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78', runtime: '@huggingface/transformers', runtimeVersion: '4.3.2', onnxRuntimeVersion: '1.30.0',
   dimensions: 384, maximumTokens: 512, dtype: 'q8', pooling: 'mean', normalize: true,
   queryPrefix: 'query: ', passagePrefix: 'passage: ',
   files: Object.freeze({

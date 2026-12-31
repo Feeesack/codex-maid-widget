@@ -1,6 +1,6 @@
 # Build and verification
 
-Build on the target operating system with **Node.js 22.12 or newer** and npm. Install dependencies with `npm ci` to use the committed lockfiles. Running or installing a packaged release does not require Node.js or npm.
+Build on the target operating system with **Node.js 24** and npm. Install dependencies with `npm ci` to use the committed lockfiles. Running or installing a packaged release does not require Node.js or npm.
 
 ## Shared version
 
@@ -11,9 +11,15 @@ node distribution/check-versions.cjs
 node --test distribution/test/version.test.cjs
 ```
 
-Keep both platform versions aligned when preparing a release.
+Version [0.5.40](releases/0.5.40.md#english) is shared across all three platforms. The Ubuntu preview appends `~rc1` to the Debian package version.
+
+## Ubuntu 24.04 LTS amd64
+
+Follow the [Ubuntu preview guide](UBUNTU.md) to build, check and install a local Debian package. Linux uses the root project and lockfile. The separate `npm run build:linux` target leaves the Windows build and the macOS project unchanged.
 
 ## Windows x64
+
+The Windows build compiles `scripts/quota-launcher.cs` with the system Windows PowerShell compiler and places `quota-launcher.exe` next to `app.asar` in the application's resources. Keep it with the same build. The installed application does not invoke a compiler during polling.
 
 Run in PowerShell from the repository root:
 
@@ -56,13 +62,22 @@ npm run build:mac
 
 Install dependencies on the target Mac architecture. The build checks ONNX CPU and Sharp resources for the requested target and fails if they are missing, instead of silently packaging another platform's native modules. Universal builds require both arm64 and x64 native dependency resources; single-architecture dependency installation alone does not prove universal readiness. Native Mac build and manual experience must be checked on macOS separately from Windows source tests.
 
-Only after an explicit release request, `npm run build:installer` creates a package under `macos/release/<version>/installers/` with a SHA-256 checksum. It checks universal executables, application layout, embedded runtime and connector, resource permissions, and app signatures.
+For a universal release build, run these commands from `macos/` after the checks above. The preparation step verifies the locked Sharp and libvips packages for both CPU architectures.
+
+```sh
+node scripts/prepare-universal-dependencies.cjs
+npm run build:installer
+```
+
+The installer builder checks universal executables, application layout, the embedded runtime and connector, resource permissions and app signatures. It writes a package and checksum to `macos/release/<version>/installers/`.
 
 The app uses an ad-hoc signature. Developer ID Application/Installer signing and Apple notarization are not configured. A successful build does not imply notarization.
 
 ## CI and lifecycle tests
 
-The macOS workflow builds one universal installer and installs that same artifact on Apple Silicon and Intel macOS runners. It checks installed-app startup, embedded-runtime MCP, rendering and follow behavior, and the native login helper.
+The [Source checks workflow](../.github/workflows/ci.yml) runs on pushes to `main` and `release/**`, on pull requests and by manual dispatch. Windows verifies installation, upgrade and removal. Ubuntu installs the Debian package, exercises a virtual X11 session with synthetic data, runs the packaged native model libraries and checks removal. Virtual X11 leaves physical GPU rendering, desktop extensions, native Wayland and real accounts untested.
+
+For branch pushes and manual runs, the [macOS workflow](../.github/workflows/macos.yml) builds one universal installer and installs that same artifact on Apple Silicon and Intel macOS runners. It checks installed-app startup, embedded-runtime MCP, rendering and follow behavior, and the native login helper. On pull requests the Mac job runs source and native checks without building an installer.
 
 Window display uses different platform mechanisms. The production Windows follow path is an independent top-level widget owned by the Codex main window; it follows the host's bounds and minimizes/restores with it, without attaching the windows' input queues. macOS uses a separate window constrained to Codex's bounds and visibility. A Windows containment check does not verify Mac Spaces or full-screen behavior. Report native runner results and manual desktop acceptance separately.
 
@@ -86,6 +101,6 @@ The hosted Windows workflow selects a supported display mode of at least 1920×1
 
 ## Release outputs
 
-Upload current installers and their SHA-256 checksums as GitHub Release assets. Source control should contain current source, necessary runtime assets, tests, build configuration, licenses, and public documentation. Exclude dependency trees, generated installers, temporary builds, logs, credentials, personal profiles, chat backups, and development-history archives.
+Publish only verified packages and `SHA256SUMS`. The Ubuntu download uses `-rc1` in its filename while the CI artifact uses `~rc1`. Keep the package bytes intact and record the final download names in the checksums. Source control should contain current source, necessary runtime assets, tests, build configuration, licenses, and public documentation. Exclude dependency trees, generated installers, temporary builds, logs, credentials, personal profiles, chat backups, and development-history archives.
 
 Check [installation instructions](INSTALLATION.md), [security guidance](../SECURITY.md), and [artwork licensing](../ARTWORK_LICENSE.md) when preparing a release.

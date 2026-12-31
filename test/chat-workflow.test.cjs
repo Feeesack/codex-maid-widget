@@ -10,6 +10,108 @@ function primeSummary(data) {
  const text=data.leaf.content.entries.map(entry=>entry.text).join(';');
  return{text,guide:'完整细节和条件回查原L1。',entries:[{text,refs:[data.leaf.ref]}]};
 }
+function legacyWorkflow(f) {
+ const workflow=new ChatWorkflow({...f,projectRoot:f.project.root,history:{close(){}},runtime:{generate:async()=>{throw Error('Authorization must never dispatch a model request');}}});f.workflow=workflow;
+ const task=workflow.generator.begin({id:'legacy-unknown',sourceWatermark:'synthetic-source',operationWatermark:1});
+ task.batches['extract-0-1']={stage:'memory',status:'unknown',attempts:1,input:100,output:80,startedAt:1,finishedAt:2};
+ task.used={calls:1,input:100,output:80,activeMs:1};workflow.generator.journal.write('memory/maintenance/generation/'+task.id+'.jsonl',task);
+ workflow.journal.write('memory/maintenance/workflow.jsonl',{schema:'codex-maid-workflow/1',id:task.id,sourceIdentity:'synthetic-identity',threadId:'thread',cutoffTurnId:'turn',state:'failed',stage:'memory',reason:'CHAT_GENERATION_SERIAL_ONLY',checkpoints:2,completed:{archive:{relativePath:'synthetic-archive.jsonl',sha256:'synthetic-sha',sourceFingerprint:'synthetic-source'}}});
+ return workflow;
+}
+test('explicit legacy recovery preserves unknown evidence, archive, source and every budget reservation',t=>{
+ const f=fixture(t),workflow=legacyWorkflow(f),before=workflow.status(),oldFile=workflow.generator.journal.file('memory/maintenance/generation/'+before.id+'.jsonl'),bytes=fs.readFileSync(oldFile);
+ assert.equal(before.recovery.canRetry,true);assert.equal(before.reason,'CHAT_GENERATION_SERIAL_ONLY');
+ assert.throws(()=>workflow.authorizeLegacyRetry({taskId:before.id}),/ACK_REQUIRED/);assert.equal(workflow.status().id,before.id);
+ assert.throws(()=>workflow.authorizeLegacyRetry({taskId:'stale',acknowledgeDuplicateUsage:true}),/NOT_ALLOWED/);
+ const next=workflow.authorizeLegacyRetry({taskId:before.id,acknowledgeDuplicateUsage:true});
+ assert.notEqual(next.id,before.id);assert.equal(next.retryOf,before.id);assert.equal(next.state,'paused');assert.equal(next.stage,'memory');assert.equal(next.checkpoints,before.checkpoints);
+ assert.deepEqual(next.completed,before.completed);assert.equal(next.sourceIdentity,before.sourceIdentity);assert.deepEqual(next.used,before.used);assert.deepEqual(next.limits,before.limits);assert.equal(next.recovery.canRetry,false);
+ assert.deepEqual(fs.readFileSync(oldFile),bytes);assert.equal(workflow.generator.task(before.id).batches['extract-0-1'].status,'unknown');
+ assert.deepEqual(workflow.journal.read('memory/maintenance/recovery/'+before.id+'.jsonl').oldWorkflow.id,before.id);
+ assert.throws(()=>workflow.authorizeLegacyRetry({taskId:before.id,acknowledgeDuplicateUsage:true}),/NOT_ALLOWED/);
+});
+test('legacy recovery resumes the same continuation after a workflow write fails',t=>{
+ const f=fixture(t),workflow=legacyWorkflow(f),old=workflow.status();const write=workflow.journal.write.bind(workflow.journal);let failOnce=true;
+ workflow.journal.write=(relative,...args)=>{if(relative==='memory/maintenance/workflow.jsonl'&&failOnce){failOnce=false;throw Error('synthetic disk failure');}return write(relative,...args);};
+ assert.throws(()=>workflow.authorizeLegacyRetry({taskId:old.id,acknowledgeDuplicateUsage:true}),/synthetic disk failure/);
+ const receipt=workflow.journal.read('memory/maintenance/recovery/'+old.id+'.jsonl');assert.equal(workflow.status().id,old.id);
+ const next=workflow.authorizeLegacyRetry({taskId:old.id,acknowledgeDuplicateUsage:true});assert.equal(next.id,receipt.newTaskId);assert.deepEqual(next.used,old.used);
+});
+test('legacy recovery refuses current requests, partial memory commits and later stages',t=>{
+ const f=fixture(t),workflow=legacyWorkflow(f),original=workflow.journal.read('memory/maintenance/workflow.jsonl'),task=workflow.generator.task(original.id);
+ for(const change of [{stage:'tree'},{completed:{...original.completed,'memory-0':{batchId:'extract-0-1'}}},{retryOf:'another'}]){
+  workflow.journal.write('memory/maintenance/workflow.jsonl',{...original,...change});assert.equal(workflow.status().recovery.canRetry,false);
+ }
+ workflow.journal.write('memory/maintenance/workflow.jsonl',original);task.batches['extract-0-1'].locator={requestId:'tracked-request'};workflow.generator.journal.write('memory/maintenance/generation/'+task.id+'.jsonl',task);assert.equal(workflow.status().recovery.canRetry,false);
+});
+test('a pre-depth continuation with a pre-turn RPC failure can be explicitly recovered once while its ledger stays unknown',t=>{
+ const f=fixture(t),workflow=legacyWorkflow(f),legacy=workflow.status();
+ const first=workflow.authorizeLegacyRetry({taskId:legacy.id,acknowledgeDuplicateUsage:true});
+ const raw=workflow.journal.read('memory/maintenance/workflow.jsonl'),task=workflow.generator.task(first.id);
+ raw.state='failed';raw.reason='CHAT_EXECUTION_UNKNOWN';delete raw.retryDepth;
+ task.used={calls:2,input:200,output:160,activeMs:2};delete task.retryDepth;
+ task.batches['extract-0-2']={stage:'memory',status:'unknown',attempts:1,input:100,output:80,outputSchema:{type:'object'},locator:{threadId:'synthetic-thread',requestId:'synthetic-request'},reason:'RPC_ERROR'};
+ workflow.journal.write('memory/maintenance/workflow.jsonl',raw);workflow.generator.journal.write('memory/maintenance/generation/'+task.id+'.jsonl',task);
+ const oldFile=workflow.generator.journal.file('memory/maintenance/generation/'+task.id+'.jsonl'),oldBytes=fs.readFileSync(oldFile);
+ assert.equal(workflow.status().recovery.reason,'maintenance-retry-unconfirmed');assert.equal(workflow.status().recovery.canRetry,true);
+ const next=workflow.authorizeLegacyRetry({taskId:first.id,acknowledgeDuplicateUsage:true});
+ assert.equal(next.retryDepth,1);assert.equal(next.retryOf,first.id);assert.deepEqual(next.used,task.used);assert.deepEqual(next.completed,first.completed);
+ assert.deepEqual(fs.readFileSync(oldFile),oldBytes);assert.equal(workflow.generator.task(first.id).batches['extract-0-2'].status,'unknown');
+ const finalJob=workflow.journal.read('memory/maintenance/workflow.jsonl'),finalTask=workflow.generator.task(next.id);
+ finalJob.state='failed';finalJob.reason='CHAT_EXECUTION_UNKNOWN';finalTask.batches=structuredClone(task.batches);
+ workflow.journal.write('memory/maintenance/workflow.jsonl',finalJob);workflow.generator.journal.write('memory/maintenance/generation/'+next.id+'.jsonl',finalTask);
+ assert.equal(workflow.status().recovery.canRetry,false);assert.throws(()=>workflow.authorizeLegacyRetry({taskId:next.id,acknowledgeDuplicateUsage:true}),/NOT_ALLOWED/);
+});
+test('a stranded legacy handoff completes all seven stages after a memory edit without rearchiving or resetting its budget',async t=>{
+ const f=fixture(t),conversation=createConversation({root:f.project.root,startedAt:'2026-10-26T12:00:00+08:00',timezone:'Asia/Shanghai',nativeThreadId:'legacy-thread'});let calls=0,failFirst=true;
+ const runtime={
+  async readOwnThread(threadId,input){return input?{threadId,sourceRecoveryVerified:true,complete:true,nextCursor:null,data:[{id:'legacy-turn',status:'completed',fullItems:true,items:[{id:'user',clientId:'original-user',turnId:'legacy-turn',role:'user',contentComplete:true,content:[{text:'Synthetic handoff source, with no real user data.'}]}]}]}:{status:'idle'};},
+  async generate(input){calls++;if(failFirst)return {status:'unknown'};const data=JSON.parse(input.input);let output;
+   if(data.sources)output={changes:[],maintenanceSignals:[],summary:{text:'Synthetic source archived.',guide:'Synthetic archive.',entries:[{text:'Synthetic source.',refs:[data.sources[0].ref]}]}};
+   else if(data.leaf)output=primeSummary(data);
+   else if(input.instructions.includes('压缩预输入'))output={segments:[]};
+   else if(input.instructions.includes('递归交接'))output={text:'Synthetic handoff.',refs:[data.latest[0].ref]};
+   else throw Error('Unexpected synthetic maintenance stage');
+   return {status:'completed',finalText:JSON.stringify(output)};
+  }
+ };
+ const workflow=new ChatWorkflow({...f,projectRoot:f.project.root,runtime});f.workflow=workflow;
+ const input={conversation,cutoffTurnId:'legacy-turn',terminal:'completed',window:128000};
+ await assert.rejects(workflow.checkpoint(input),{code:'CHAT_EXECUTION_UNKNOWN'});const old=workflow.status(),task=workflow.generator.task(old.id),batch=Object.values(task.batches)[0];
+ delete batch.outputSchema;delete batch.locator;delete batch.threadId;delete batch.turnId;delete batch.requestId;
+ workflow.generator.journal.write('memory/maintenance/generation/'+old.id+'.jsonl',task);
+ const oldBytes=fs.readFileSync(workflow.generator.journal.file('memory/maintenance/generation/'+old.id+'.jsonl'));
+ const archive=workflow.journal.file(old.completed.archive.relativePath),archiveBytes=fs.readFileSync(archive),archiveTime=fs.statSync(archive).mtimeMs;
+ f.memory.save({module:'persona',operationId:'synthetic-edit-before-retry',baseVersion:f.memory.getModule('persona').version,action:'upsert',payload:{names:{pet_name:'合成恢复角色'}}});
+ assert.equal(workflow.status().recovery.canRetry,true);const retry=workflow.authorizeLegacyRetry({taskId:old.id,acknowledgeDuplicateUsage:true});assert.equal(calls,1);assert.deepEqual(retry.used,task.used);
+ failFirst=false;const result=await workflow.checkpoint(input);assert.equal(result.state,'startup-ready');assert.equal(workflow.generator.task(result.taskId).used.calls,calls);
+ const done=workflow.confirmSwitch({taskId:result.taskId,newThreadId:'synthetic-next-thread',operationWatermark:result.startup.operationWatermark});
+ assert.equal(done.state,'completed');assert.equal(workflow.status().progress,1);assert.equal(workflow.status().recovery.canRetry,false);
+ assert.deepEqual(fs.readFileSync(archive),archiveBytes);assert.equal(fs.statSync(archive).mtimeMs,archiveTime);
+ assert.deepEqual(fs.readFileSync(workflow.generator.journal.file('memory/maintenance/generation/'+old.id+'.jsonl')),oldBytes);
+});
+test('maintenance repairs invalid final JSON once and reuses the repaired result after reopening', async t => {
+ const f=fixture(t); let calls=0;
+ const runtime={generate:async()=>({status:'completed',finalText:++calls===1?'not JSON':JSON.stringify({text:'valid synthetic result'})})};
+ const make=()=>new ChatWorkflow({...f,projectRoot:f.project.root,runtime,history:{close(){}}});
+ let workflow=make(); f.workflow=workflow; const job=workflow.generator.begin({id:'repair-output',sourceWatermark:'synthetic-source'});
+ const schema={type:'object',additionalProperties:false,required:['text'],properties:{text:{type:'string'}}};
+ const args=[job,'extract-0-1','memory','Return the requested JSON.',{synthetic:true},schema,256];
+ assert.deepEqual(await workflow._generate(...args),{text:'valid synthetic result'});
+ assert.equal(calls,2); assert.equal(workflow.generator.task(job.id).batches['extract-0-1'].status,'invalid-output');
+ workflow=make(); f.workflow=workflow;
+ assert.deepEqual(await workflow._generate(...args),{text:'valid synthetic result'}); assert.equal(calls,2);
+});
+test('maintenance never repairs unknown execution or dispatches a third invalid-output request',async t=>{
+ const f=fixture(t); let calls=0,unknown=true;
+ const workflow=new ChatWorkflow({...f,projectRoot:f.project.root,history:{close(){}},runtime:{generate:async()=>{calls++;return unknown?{status:'unknown'}:{status:'completed',finalText:'not JSON'};}}});f.workflow=workflow;
+ const schema={type:'object',required:['text'],properties:{text:{type:'string'}}};
+ const first=workflow.generator.begin({id:'unknown-output',sourceWatermark:'unknown-source'});
+ await assert.rejects(workflow._generate(first,'extract','memory','Return JSON.',{},schema,256),/CHAT_EXECUTION_UNKNOWN/);assert.equal(calls,1);
+ unknown=false;const second=workflow.generator.begin({id:'invalid-output',sourceWatermark:'invalid-source'});
+ await assert.rejects(workflow._generate(second,'extract','memory','Return JSON.',{},schema,256),/CHAT_GENERATION_OUTPUT/);assert.equal(calls,3);
+ await assert.rejects(workflow._generate(second,'extract','memory','Return JSON.',{},schema,256),/CHAT_GENERATION_OUTPUT/);assert.equal(calls,3);
+});
 test('real workflow connects native source, archive, extraction, views, unique tree, handoff and confirmed switch', async t => {
   const f = fixture(t), conversation = createConversation({ root: f.project.root, startedAt: '2026-10-26T12:00:00+08:00', timezone: 'Asia/Shanghai', nativeThreadId: 'thread' }); let calls = 0;
   const refs = [`${conversation.conversationId}/M000001/P01`];

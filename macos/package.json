@@ -1,6 +1,6 @@
 {
   "name": "codex-maid-widget",
-  "version": "0.5.15",
+  "version": "0.5.40",
   "description": "Codex 女仆额度桌面挂件 · macOS 适配版",
   "main": "src/entry.cjs",
   "private": true,
@@ -31,12 +31,12 @@
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",
-    "electron": "44.7.2"
+    "electron": "44.10.0"
   },
   "engines": {
     "node": ">=22.12.0"
   },
   "dependencies": {
-    "@huggingface/transformers": "3.8.1"
+    "@huggingface/transformers": "4.3.2"
   }
 }

@@ -1,5 +1,10 @@
 name: macOS universal installer and native verification
 on:
+  workflow_call:
+    inputs:
+      validate_only:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       validate_only:
@@ -12,13 +17,15 @@ permissions:
 jobs:
   validate:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: macos
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -30,7 +37,13 @@ jobs:
         run: node --test ../distribution/test/version.test.cjs
       - run: npm ci
       - run: node scripts/prepare-chat-semantic.cjs --download
-      - run: npm test
+      - name: Run macOS source tests in a disposable profile
+        run: |
+          HOME="$(mktemp -d "$RUNNER_TEMP/maid-home.XXXXXXXX")"
+          export HOME
+          export CODEX_HOME="$HOME/模拟 Codex" CODEX_MAID_HOME="$HOME/挂件 数据"
+          mkdir -p "$CODEX_HOME" "$CODEX_MAID_HOME"
+          node --test --test-concurrency=1 test/*.test.cjs
       - run: npm run smoke
         env:
           CODEX_MAID_SCREENSHOTS: ${{ runner.temp }}/maid-smoke
@@ -40,6 +53,7 @@ jobs:
         if: always()
         with:
           name: macOS-smoke
+          retention-days: 7
           if-no-files-found: ignore
           path: ${{ runner.temp }}/maid-smoke
   build:
@@ -52,6 +66,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -68,17 +84,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Codex-Maid-Widget-macOS-universal-installer
+          retention-days: 7
           if-no-files-found: error
           compression-level: 0
           path: |
             macos/release/**/installers/*.pkg
             macos/release/**/installers/*.sha256
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: macOS-smoke-build
-          if-no-files-found: ignore
-          path: ${{ runner.temp }}/maid-smoke
   install:
     needs: build
     strategy:
@@ -97,6 +108,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -131,7 +144,16 @@ jobs:
           ELECTRON_RUN_AS_NODE=1 "$runtime" '/Applications/Codex-Maid-Widget.app/Contents/Resources/integration/connect.cjs'
       - name: Run platform tests and native checks on each real architecture
         run: |
-          npm test
+          mkdir -p resources
+          cp -R /Applications/Codex-Maid-Widget.app/Contents/Resources/chat-semantic resources/
+          node scripts/prepare-chat-semantic.cjs
+          HOME="$(mktemp -d "$RUNNER_TEMP/maid-home.XXXXXXXX")"
+          export HOME
+          export CODEX_HOME="$HOME/模拟 Codex" CODEX_MAID_HOME="$HOME/挂件 数据"
+          mkdir -p "$CODEX_HOME" "$CODEX_MAID_HOME"
+          node --test --test-concurrency=1 test/*.test.cjs
+      - name: Exercise the native Electron windows and helper
+        run: |
           npm run check:native
           npm run check:follow
       - name: Verify the installed background helper with real launchd

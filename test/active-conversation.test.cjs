@@ -18,11 +18,15 @@ const activity = (seconds = 1, { threadId = A, active = true, visible = true, fo
   `${timestamp(seconds)} info [app-server-manager] thread_stream_view_activity_changed active=${active} conversationId=${threadId} rendererWebContentsId=${webContentsId} rendererWindowAppearance=${appearance} rendererWindowFocused=${focused} rendererWindowId=${windowId} rendererWindowVisible=${visible} resumeState=resumed streamRole=owner`;
 const route = (seconds = 2, { threadId = A, routePath = `/local/${threadId}`, ownerId = threadId, windowId = 1, webContentsId = 10, event = 'IAB_LIFECYCLE received browser sidebar owner sync' } = {}) =>
   `${timestamp(seconds)} info [FetchHandler] ${event} browserTabId=null conversationId=${ownerId} originWebContentsId=${webContentsId} ownerRoutePath=${routePath} windowId=${windowId}`;
+const bareActivity = (seconds = 1, { threadId = A, active = true } = {}) =>
+  `${timestamp(seconds)} info [app-server-manager] thread_stream_view_activity_changed active=${active} conversationId=${threadId} resumeState=resumed streamRole=owner`;
+const renderer = (seconds = 1, { visible = true, focused = true, appearance = 'primary', windowId = 1, webContentsId = 10 } = {}) =>
+  `${timestamp(seconds)} info [electron-message-handler] Skills/list ok entryCount=3 rendererWebContentsId=${webContentsId} rendererWindowAppearance=${appearance} rendererWindowFocused=${focused} rendererWindowId=${windowId} rendererWindowVisible=${visible}`;
 
 async function fixture(t, options = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'maid-active-conversation-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const root = path.join(directory, 'isolated-codex-logs');
+  const root = path.join(directory, '自定义 Codex 日志');
   const date = path.join(root, '2026', '10', '18');
   await fs.mkdir(date, { recursive: true });
   let now = BASE + 300000;
@@ -201,6 +205,35 @@ test('a second visible primary Home/other/unconfirmed window makes a single chat
     await data.file(lines);
     assert.equal((await data.detector.resolve()).reason, 'multiple-windows');
   }
+});
+
+test('stale visible primary metadata does not block a newer single chat candidate', async t => {
+  const data = await fixture(t);
+  data.setNow(BASE + 1300000);
+  await data.file([
+    renderer(1, { windowId: 1, webContentsId: 10 }),
+    renderer(1200, { windowId: 2, webContentsId: 20 }),
+    route(1201, { threadId: B, windowId: 2, webContentsId: 20 }),
+  ]);
+  const result = await data.detector.resolve();
+  assert.equal(result.status, 'ready');
+  assert.equal(result.threadId, B);
+  assert.equal(result.windowId, 2);
+});
+
+test('stale prior chat route does not block a newer current chat route', async t => {
+  const data = await fixture(t);
+  data.setNow(BASE + 1300000);
+  await data.file([
+    renderer(1, { windowId: 1, webContentsId: 10 }),
+    route(2, { threadId: A, windowId: 1, webContentsId: 10 }),
+    renderer(1200, { windowId: 2, webContentsId: 20 }),
+    route(1201, { threadId: B, windowId: 2, webContentsId: 20 }),
+  ]);
+  const result = await data.detector.resolve();
+  assert.equal(result.status, 'ready');
+  assert.equal(result.threadId, B);
+  assert.equal(result.windowId, 2);
 });
 
 test('window and webContents identity must agree before combining activity and route evidence', async t => {
@@ -421,4 +454,92 @@ test('concurrent resolve calls share one passive observation without extra I/O',
   assert.equal((await first).threadId, A);
   assert.equal(data.count.opens, 1);
   assert.equal(data.count.processes, 2);
+});
+
+test('renderer window metadata supports the current desktop log format while only the route chooses the chat', async t => {
+  const data = await fixture(t);
+  await data.file([bareActivity(1, { threadId: B }), route(2, { threadId: A, ownerId: B }), renderer(3)]);
+  const selected = await data.detector.resolve();
+  assert.equal(selected.status, 'ready');
+  assert.equal(selected.threadId, A);
+  assert.equal(selected.source, 'app-window-log');
+  assert.equal(selected.windowId, 1);
+  assert.equal(JSON.stringify(data.detector.cache).includes('Skills/list'), false);
+});
+
+test('renderer classification and a bare stream activity never replace missing, Home or unknown routes', async t => {
+  for (const routePath of [null, '/', '/settings', '/local/not-a-uuid']) {
+    const data = await fixture(t);
+    const lines = [renderer(), bareActivity(2, { threadId: B })];
+    if (routePath !== null) lines.push(route(3, { routePath, ownerId: B }));
+    await data.file(lines);
+    assert.equal((await data.detector.resolve()).reason, 'window-unconfirmed');
+  }
+});
+
+test('renderer classification preserves auxiliary-window and multiple-primary-window safeguards', async t => {
+  for (const appearance of ['avatarOverlay', 'detached', 'spotlight']) {
+    const auxiliary = await fixture(t);
+    await auxiliary.file([renderer(1, { appearance }), route()]);
+    assert.equal((await auxiliary.detector.resolve()).reason, 'window-unconfirmed');
+  }
+  const data = await fixture(t);
+  const filename = await data.file([renderer(), route(),
+    renderer(3, { windowId: 2, webContentsId: 20, focused: false }),
+    route(4, { windowId: 2, webContentsId: 20, routePath: '/' })]);
+  assert.equal((await data.detector.resolve()).reason, 'multiple-windows');
+  await fs.appendFile(filename, `${renderer(5, { windowId: 2, webContentsId: 20, visible: false, focused: false })}\n`);
+  assert.equal((await data.detector.resolve()).threadId, A);
+});
+
+test('renderer metadata requires the trusted logger, complete primitive suffix and matching webContents', async t => {
+  const complete = renderer();
+  const invalid = [
+    complete.replace('[electron-message-handler]', '[unrelated-fixture]'),
+    complete.replace(' rendererWindowVisible=true', ''),
+    complete.replace(' rendererWindowFocused=true', ''),
+    complete.replace('rendererWindowId=1', 'rendererWindowId=unknown'),
+    complete.replace('rendererWindowVisible=true', 'rendererWindowVisible=maybe'),
+    complete.replace('entryCount=3', 'entryCount=3 rendererWindowId=2'),
+    `${timestamp(1)} info [electron-message-handler] unrelated message="${complete.slice(complete.indexOf('rendererWebContentsId='))}"`,
+    `${timestamp(1)} info [electron-message-handler] unrelated message="PRIVATE ${complete}"`,
+    `${timestamp(1)} info [electron-message-handler] unrelated payload={"text":"${complete.slice(complete.indexOf('rendererWebContentsId='))}"}`,
+    `${timestamp(1)} info [electron-message-handler] unrelated payload=[{"text":"${complete.slice(complete.indexOf('rendererWebContentsId='))}"}]`,
+  ];
+  for (const line of invalid) {
+    const data = await fixture(t);
+    await data.file([line, route()]);
+    assert.equal((await data.detector.resolve()).reason, 'window-unconfirmed');
+    assert.equal(JSON.stringify(data.detector.cache).includes('PRIVATE'), false);
+  }
+  const mismatch = await fixture(t);
+  await mismatch.file([renderer(1, { webContentsId: 99 }), route()]);
+  assert.equal((await mismatch.detector.resolve()).reason, 'window-unconfirmed');
+});
+
+test('current-format route switches do not borrow bare activity identity or lose the primary classification', async t => {
+  const data = await fixture(t);
+  const filename = await data.file([renderer(), bareActivity(2), route(3)]);
+  const original = await data.detector.resolve();
+  assert.equal(original.threadId, A);
+  await fs.appendFile(filename, `${route(4, { threadId: B })}\n${bareActivity(5, { threadId: A, active: false })}\n`);
+  const switched = await data.detector.resolve();
+  assert.equal(switched.threadId, B);
+  assert.notEqual(switched.versionKey, original.versionKey);
+  await fs.appendFile(filename, `${renderer(6, { focused: false })}\n`);
+  assert.equal((await data.detector.resolve()).versionKey, switched.versionKey);
+});
+
+test('legacy activity and renderer classification use their real order without reviving an invalidated route', async t => {
+  const data = await fixture(t);
+  const filename = await data.file([activity(), route(), renderer(3, { visible: false, focused: false })]);
+  assert.equal((await data.detector.resolve()).reason, 'window-unconfirmed');
+  await fs.appendFile(filename, `${activity(4)}\n`);
+  assert.equal((await data.detector.resolve()).threadId, A);
+  await fs.appendFile(filename, `${renderer(5, { visible: false, focused: false })}\n${renderer(6)}\n`);
+  assert.equal((await data.detector.resolve()).threadId, A);
+  await fs.appendFile(filename, `${activity(7, { active: false })}\n${renderer(8)}\n`);
+  assert.equal((await data.detector.resolve()).reason, 'window-unconfirmed');
+  await fs.appendFile(filename, `${route(9, { threadId: B })}\n`);
+  assert.equal((await data.detector.resolve()).threadId, B);
 });

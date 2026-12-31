@@ -109,7 +109,12 @@ for (const source of ['../src/account-registry.cjs', '../macos/src/account-regis
       { id: 'unknown', primary: { remainingPercent: 30, resetsAt: seconds(NOW) + 60 } },
     ] });
     const account = registry.snapshot().accounts[0];
-    assert.equal(account.status, 'unknown');
+    // The weekly deadline is the only one this account has, so it drives the
+    // status instead of leaving the record unread.
+    assert.equal(account.status, 'countdown');
+    assert.equal(account.weeklyOnly, true);
+    assert.equal(account.hasFiveHour, false);
+    assert.equal(account.hasWeekly, true);
     assert.equal(account.resetsAt, null);
     assert.equal(account.remainingPercent, null);
     assert.equal(account.weeklyRemainingPercent, 50);
@@ -136,6 +141,25 @@ for (const source of ['../src/account-registry.cjs', '../macos/src/account-regis
     ] });
     assert.equal(registry.snapshot().accounts[1].remainingPercent, 20);
     assert.equal(registry.snapshot().accounts[1].resetsAt, seconds(NOW) + 600);
+  });
+
+  test(title + ': last-reported periods survive restart without turning weekly data into an alarm', t => {
+    const {registry, file} = fixture(t), now = seconds(NOW);
+    registry.observe({key:KEY_A, buckets:[bucket(now + 900, 32)]});
+    registry.observe({key:KEY_A, buckets:[bucket(now + 390000, 0.03, {windowDurationMins:10080})]});
+    registry.observe({key:KEY_B, buckets:[bucket(now + 900, 81, {windowDurationMins:45})]});
+    const resumed = new AccountRegistry({file, now:() => NOW + 1000});
+    const [week, other] = resumed.snapshot(KEY_A).accounts;
+    assert.equal(week.current, true);
+    assert.equal(week.weeklyOnly, true);
+    assert.equal(week.weeklyRemainingPercent, .03);
+    assert.equal(week.hasFiveHour, false);
+    assert.equal(week.resetsAt, now + 900, 'the ledger preserves previously scheduled reminders');
+    assert.equal(other.hasFiveHour, false); assert.equal(other.hasWeekly, false);
+    assert.equal(other.weeklyOnly, false);
+    assert.equal(resumed.nextDueAt(), (now + 900) * 1000);
+    assert.equal(resumed.due(NOW + 1000000).length, 1);
+    assert.equal(resumed.nextDueAt(), null, 'weekly-only observation did not schedule an alert');
   });
 
   test(`${title}: weekly observations persist per account and expire independently of five-hour quotas`, t => {

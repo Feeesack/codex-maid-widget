@@ -21,11 +21,12 @@ function initialize(f) {
   return f.service.initialize({ selectionId: selected.selectionId, petName: '小龙娘', userNickname: '测试昵称' });
 }
 
-test('chat page migration preserves the original eight-page order and is explicitly opt-in', () => {
+test('chat page remains opt-in while IP purity appends to existing information pages', () => {
   const old = { bubblePageOrder: ['phrase','accounts','quota','conversation','week','today','lastTurn','resetForecast'], bubbleHiddenPages: ['accounts'], defaultBubblePage: 'phrase', mode: 'week' };
   const value = sanitize(old);
   assert.equal(value.chatPageEnabled, false);
-  for (const key of ['bubblePageOrder', 'bubbleHiddenPages', 'defaultBubblePage', 'mode']) assert.deepEqual(value[key], old[key]);
+  assert.deepEqual(value.bubblePageOrder, [...old.bubblePageOrder, 'ipPurity']);
+  for (const key of ['bubbleHiddenPages', 'defaultBubblePage', 'mode']) assert.deepEqual(value[key], old[key]);
   assert.equal(sanitize({ ...old, chatPageEnabled: true, mode: 'chat' }).mode, 'chat');
   assert.equal(sanitize({ ...old, chatPageEnabled: false, mode: 'chat' }).mode, 'quota');
 });

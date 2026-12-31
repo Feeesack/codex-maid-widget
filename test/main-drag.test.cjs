@@ -65,7 +65,8 @@ function controller(variant, options = {}) {
   let nativeSizeError = options.nativeSizeError || 0;
   const widget = {
     getNativeWindowHandle: () => '12345', isVisible: () => true, hide() {},
-    webContents: { send(name, value) { if (name === 'state') broadcasts.push(JSON.parse(JSON.stringify(value))); } }, isDestroyed: () => false,
+    on() {}, getContentBounds: () => ({ ...bounds }), setShape() {},
+    webContents: { on() {}, send(name, value) { if (name === 'state') broadcasts.push(JSON.parse(JSON.stringify(value))); } }, isDestroyed: () => false,
     getPosition: () => [bounds.x, bounds.y], getBounds: () => ({ ...bounds }),
     setPosition(x, y) {
       calls.push({ kind: 'position', x, y });
@@ -74,12 +75,12 @@ function controller(variant, options = {}) {
     setBounds(value) {
       calls.push({ kind: 'bounds', ...value });
       bounds = { ...bounds, ...value };
-      if (Object.hasOwn(value, 'width')) bounds.width += nativeSizeError;
+      if (Object.hasOwn(value, 'width')) bounds.width += options.widthRounding?.(value) ?? nativeSizeError;
       if (Object.hasOwn(value, 'height')) bounds.height += nativeSizeError;
     },
     setIgnoreMouseEvents() {}, setAlwaysOnTop() {}, setOpacity() {}, show() {}, moveTop() {},
   };
-  const settingsWindow = { setTitle() {}, webContents: { send() {} }, isDestroyed: () => false };
+  const settingsWindow = { setTitle() {}, setMenu() {}, webContents: { mainFrame: {}, send() {} }, isDestroyed: () => false };
   const ipcMain = new EventEmitter();
   const handlers = new Map();
   ipcMain.handle = (name, callback) => handlers.set(name, callback);
@@ -99,11 +100,13 @@ function controller(variant, options = {}) {
     './codex-window.cjs': { CodexWindowProvider: class { constructor() { throw new Error('Native provider must remain isolated'); } } },
   });
   const modules = {
-    electron: { app, ipcMain, screen: {
+    electron: { app, ipcMain, Menu: { buildFromTemplate: items => items }, screen: {
       getCursorScreenPoint: () => ({ ...cursor }),
-      getPrimaryDisplay: () => ({ workArea: primary }),
+      getPrimaryDisplay: () => ({ workArea: options.area || primary }),
+      ...(options.nearest ? { getDisplayNearestPoint: options.nearest } : {}),
       getDisplayMatching(value) {
         displayInputs.push({ ...value });
+        if (options.area) return { workArea: options.area, scaleFactor: options.dpi };
         const overlap = area => Math.max(0, Math.min(value.x + value.width, area.x + area.width) - Math.max(value.x, area.x)) *
           Math.max(0, Math.min(value.y + value.height, area.y + area.height) - Math.max(value.y, area.y));
         return { workArea: overlap(left) > overlap(primary) ? left : primary };
@@ -122,6 +125,7 @@ function controller(variant, options = {}) {
       }) }); }
     } },
     './data-home.cjs': { prepareDataHome: () => fakeHome },
+    ...(variant.platform === 'linux' ? { './linux-desktop.cjs': isolatedModule('linux-desktop.cjs', { 'node:path': path }) } : {}),
     './character-library.cjs': {}, './codex-data.cjs': {}, './codex-desktop.cjs': {},
     './auth-change-watch.cjs': {}, './windows-launch.cjs': {}, './macos-launch.cjs': {},
     './platform.cjs': { supportsDesktopFollow: () => false }, './desktop-observation.cjs': {},
@@ -139,7 +143,7 @@ function controller(variant, options = {}) {
   };
   const source = fs.readFileSync(path.join(variant.root, 'src', 'main.cjs'), 'utf8');
   vm.runInNewContext(source + '\nwidget = __widget; settingsWindow = __settingsWindow; library = __library; setupIpc();\n' +
-    'module.exports = { getSettings() { return settings; }, resetPosition, applyWindowSettings, state };', context, { filename: 'main.cjs' });
+    'module.exports = { getSettings() { return settings; }, resetPosition, refitDesktop, applyWindowSettings, state };', context, { filename: 'main.cjs' });
   return { calls, writes, displayInputs, broadcasts, advance,
     get bounds() { return { ...bounds }; },
     get settings() { return JSON.parse(JSON.stringify(context.module.exports.getSettings())); },
@@ -150,6 +154,11 @@ function controller(variant, options = {}) {
     nativeError(value) { nativeSizeError = value; },
     drift(value) { bounds = { ...bounds, ...value }; },
     reset: context.module.exports.resetPosition,
+    resize(area) { options.area = area; context.module.exports.refitDesktop(); },
+    preview(value) {
+      const sender = settingsWindow.webContents;
+      return handlers.get('preview-appearance')({ sender, senderFrame: sender.mainFrame }, value);
+    },
     apply: context.module.exports.applyWindowSettings,
     settingsSender: settingsWindow.webContents,
   };
@@ -226,8 +235,16 @@ for (const variant of variants) {
     assert.deepEqual(control.bounds, { x: 1680, y: 780, width: 229, height: 289 });
     control.emit('end');
     assert.ok(control.displayInputs.some(value => value.x === 1680 && value.y === 780 && value.width === 228 && value.height === 288));
-    assert.deepEqual(control.displayInputs.at(-1), { x: 1692, y: 792, width: 228, height: 288 });
-    assert.deepEqual(control.calls.at(-1), { kind: 'bounds', x: 1692, y: 792, width: 228, height: 288 });
+    const windows = variant.platform === 'win32';
+    const preferred = { kind: 'bounds', x: 1692, y: 792, width: 228, height: 288 };
+    assert.deepEqual(control.calls.at(windows ? -2 : -1), preferred);
+    const final = windows ? { x: 1691, y: 791 } : { x: 1692, y: 792 };
+    assert.deepEqual(control.displayInputs.at(-1), { ...final, width: 228, height: 288 });
+    assert.deepEqual(control.calls.at(-1), { ...preferred, ...final });
+    if (windows) {
+      assert.equal(control.bounds.x + control.bounds.width, primary.width);
+      assert.equal(control.bounds.y + control.bounds.height, primary.height);
+    }
     assert.deepEqual(control.settings.position, { x: 1692, y: 792 });
     assert.equal(control.settings.mirror, false);
   });
@@ -318,5 +335,152 @@ for (const variant of variants) {
     assert.deepEqual(control.bounds, { x: 200, y: 180, width: 228, height: 288 });
     assert.equal(control.calls.length, 0);
     assert.equal(control.writes.length, 0);
+  });
+}
+
+for (const variant of [...variants, { name:'Linux standalone', root:projectRoot, platform:'linux' }]) {
+  test(variant.name + ': bubble round trips use preferred DIP size on either side of the centre', () => {
+    for (const [x, mirror] of [[842,true], [852,false]]) {
+      const control = controller(variant, {bounds:{x,y:240}, settings:{position:{x,y:240}, mirror}, nativeSizeError:1});
+      for (let i = 0; i < 30; i++) {
+        control.patch({bubbleScale:1.4});
+        assert.equal(control.bounds.x, mirror ? x : x - 85);
+        assert.equal(control.bounds.y, 181);
+        assert.equal(control.settings.mirror, mirror);
+        control.patch({bubbleScale:1});
+        assert.deepEqual(control.settings.position, {x, y:240});
+        assert.equal(control.settings.mirror, mirror);
+      }
+    }
+  });
+
+  test(variant.name + ': resizing on a negative-coordinate display respects top and side work-area bounds', () => {
+    const control = controller(variant);
+    control.emit('start'); control.moveCursor(-1060, 15); control.emit('move'); control.emit('end');
+    control.patch({bubbleScale:1.4});
+    assert.deepEqual(control.bounds, {x:-1260, y:left.y, width:313, height:347});
+    assert.equal(control.settings.mirror, true);
+    control.emit('start'); control.moveCursor(-110, 610); control.emit('move'); control.emit('end');
+    assert.ok(control.bounds.x >= left.x && control.bounds.x + control.bounds.width <= 0);
+    assert.equal(control.settings.mirror, false);
+    const right = control.bounds.x + control.bounds.width, bottom = control.bounds.y + control.bounds.height;
+    control.patch({bubbleScale:.8});
+    assert.equal(control.bounds.x + control.bounds.width, right);
+    assert.equal(control.bounds.y + control.bounds.height, bottom);
+  });
+
+  test(variant.name + ': a constrained desktop resizes the bubble first and restores the chosen scales', () => {
+    const small = { x: -960, y: -40, width: 960, height: 500 };
+    const control = controller(variant, { area: small, settings: { scale: 1.6, bubbleScale: 1.4 } });
+    const verify = (area, side) => {
+      const { x, y, width, height } = control.bounds;
+      const { factor, bubbleScale, width: canvas, height: canvasHeight } = control.state().bubbleLayout;
+      assert.equal(width, Math.round(factor * canvas));
+      assert.equal(height, Math.round(factor * canvasHeight));
+      assert.ok(x >= area.x && y >= area.y && x + width <= area.x + area.width && y + height <= area.y + area.height);
+      assert.equal(x, side === 'left' ? area.x : area.x + area.width - width);
+      assert.equal(y + height, area.y + area.height);
+      assert.equal(control.settings.scale, 1.6);
+      assert.equal(control.settings.bubbleScale, 1.4);
+      return { factor, bubbleScale };
+    };
+    control.reset();
+    const initial = verify(small, 'right');
+    assert.equal(initial.factor, .96);
+    assert.ok(initial.bubbleScale > 1 && initial.bubbleScale < 1.4);
+    control.preview({ bubbleScale: .8 });
+    assert.equal(verify(small, 'right').bubbleScale, .8);
+    control.preview({ scale: .6 });
+    assert.equal(verify(small, 'right').factor, .36);
+    control.preview(null);
+    assert.deepEqual(verify(small, 'right'), initial);
+    control.resize(primary);
+    assert.equal(verify(primary, 'right').bubbleScale, 1.4);
+    assert.equal(control.writes.length, 1, 'preview and display changes must not persist limits');
+    control.resize(small);
+    control.emit('start');
+    control.moveCursor(-140, 310);
+    control.emit('move'); control.emit('end');
+    verify(small, 'left');
+    assert.equal(control.settings.mirror, true);
+    const exact = { x: 72, y: -55, width: 501, height: 555 };
+    control.resize(exact);
+    assert.equal(verify(exact, 'left').bubbleScale, 1.4);
+    control.resize(primary);
+    assert.equal(verify(primary, 'left').bubbleScale, 1.4);
+    const tiny = { x: 0, y: -63, width: 307, height: 361 };
+    control.resize(tiny);
+    assert.ok(verify(tiny, 'left').factor < .96);
+    control.resize(primary);
+    assert.equal(verify(primary, 'left').factor, .96);
+  });
+
+  test(variant.name + ': reset during a preview saves the preferred corner and cancellation stays there', () => {
+    const area = { x: -960, y: -40, width: 960, height: 500 };
+    const control = controller(variant, { area, settings: { scale: 1.6, bubbleScale: 1.4 } });
+    control.apply(); control.preview({ scale: .6, bubbleScale: .8 });
+    control.reset();
+    assert.equal(control.bounds.width, 137);
+    assert.deepEqual(control.settings.position, { x: -420, y: -39 });
+    assert.equal(control.writes.length, 1);
+    control.preview(null);
+    assert.deepEqual(control.bounds, { x: -420, y: -39, width: 420, height: 499 });
+    assert.equal(control.settings.bubbleScale, 1.4);
+  });
+
+  if (variant.platform === 'win32') test('Windows: moving the right edge onto a different pixel grid can change the native width', () => {
+    const area = { x: -911, y: -40, width: 911, height: 464 };
+    const control = controller(variant, { area, settings: { scale: 1.6, bubbleScale: 1.4 },
+      widthRounding: ({ x, width }) => x === -370 && width === 369 ? 2 : 1 });
+    control.reset();
+    assert.equal(control.settings.position.x, -369, 'persist the intended anchor');
+    assert.equal(control.calls.length, 3, 'one move, one correction for the new pixel grid');
+    assert.equal(control.bounds.x, -370);
+    assert.ok(control.bounds.x + control.bounds.width <= 0);
+    assert.equal(control.state().bubbleLayout.factor, .96);
+  });
+
+  if (variant.platform === 'win32') test('Windows: exact and double-rounded surfaces keep both edges inside the desktop', () => {
+    const normal = { x: -911, y: -40, width: 911, height: 464 };
+    const exact = { x: 77, y: -85, width: 501, height: 555 };
+    const control = controller(variant, { area: normal, settings: { scale: 1.6, bubbleScale: 1.4 }, nativeSizeError: 2 });
+    for (const area of [normal, exact, primary, normal]) {
+      control.resize(area);
+      control.reset();
+      const { x, y, width, height } = control.bounds;
+      assert.ok(x >= area.x && y >= area.y);
+      assert.ok(x + width <= area.x + area.width && y + height <= area.y + area.height);
+      if (area === primary) {
+        // No desktop limit here. Keep the same 501 × 555 request as
+        // every ordinary drag, even on a grid that adds two DIP.
+        assert.deepEqual([width, height], [503, 557]);
+        assert.deepEqual([control.calls.at(-1).width, control.calls.at(-1).height], [501, 555]);
+      } else {
+        assert.ok(Math.abs(width - (area === normal ? 369 : 501)) <= 1);
+        assert.ok(Math.abs(height - (area === normal ? 464 : 555)) <= 1);
+      }
+      assert.equal(control.settings.bubbleScale, 1.4);
+    }
+  });
+
+  test(variant.name + ': fractional native readback never inflates the canvas when dragging across displays', () => {
+    const small = { x: -911, y: -40, width: 911, height: 464 };
+    const control = controller(variant, { settings: { scale: 1.6, bubbleScale: 1.4 }, nativeSizeError: 1,
+      nearest: point => point.x < 0 ? { workArea: small, scaleFactor: 1.5 } : { workArea: primary, scaleFactor: 2 } });
+    control.apply();
+    for (let i = 0; i < 8; i++) {
+      control.emit('start');
+      control.moveCursor(-700, 83);
+      control.emit('move'); control.emit('end');
+      assert.equal(control.bounds.x, small.x);
+      const tolerance = variant.platform === 'win32' ? 0 : 1;
+      assert.ok(control.bounds.y >= small.y && control.bounds.y + control.bounds.height <= small.y + small.height + tolerance);
+      assert.ok(control.state().bubbleLayout.bubbleScale < 1.4);
+      control.emit('start'); control.moveCursor(400, 300);
+      control.emit('move'); control.emit('end');
+      assert.equal(control.bounds.width, 502);
+      assert.equal(control.bounds.height, 556);
+      assert.equal(control.state().bubbleLayout.bubbleScale, 1.4);
+    }
   });
 }

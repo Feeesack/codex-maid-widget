@@ -99,6 +99,12 @@
   }
   register({
     '显示女仆 · Ctrl+Alt+M': 'Show companion · Ctrl+Alt+M',
+    '本次显示桌宠聊天进度': 'Show companion chat progress this session',
+    '聊天恢复信息保存失败。请检查项目目录的可写权限和可用空间，然后重试退出。': 'Chat recovery data could not be saved. Check project folder permissions and free space, then try quitting again.',
+    '桌宠聊天进度 · Ctrl+Alt+J 关闭': 'Companion chat progress · Ctrl+Alt+J to turn off',
+    '桌宠聊天进度（快捷键被占用）': 'Companion chat progress (shortcut unavailable)',
+    '桌宠 · 处理中': 'Chat · Working', '桌宠 · 正在回复': 'Chat · Replying',
+    '桌宠 · 已回复': 'Chat · Replied', '桌宠 · 已停止': 'Chat · Stopped', '桌宠 · 回复失败': 'Chat · Failed',
     '刷新额度': 'Refresh quota', '切换形象': 'Change character', '设置': 'Settings',
     '鼠标穿透 · Ctrl+Alt+Shift+M': 'Click-through · Ctrl+Alt+Shift+M',
     '始终置顶': 'Always on top', '仅在 Codex 窗口内显示': 'Show only inside the Codex window',

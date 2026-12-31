@@ -27,7 +27,7 @@ class NativeFixture extends EventEmitter {
     const turn = { id, status: 'inProgress', fullItems: true, items: [user] }; this.threads.get(threadId).push(turn);
     this.emit('message', { threadId, ...user, completed: true }); this.emit('turn', { threadId, id, status: 'inProgress' });
     if (this.immediate) this.complete(threadId);
-    return { id, status: turn.status };
+    return { threadId, id, status: turn.status };
   }
   complete(threadId, status = 'completed') {
     const turn = this.threads.get(threadId).at(-1), request = this.sent.find(value => value.threadId === threadId && value.clientMessageId === turn.items[0].clientId);
@@ -69,6 +69,38 @@ test('production service sends default model/effort and streams without writing 
   assert.equal(native.sent[0].model, 'gpt-6.1-sol'); assert.equal(native.sent[0].effort, 'medium'); assert.equal(state.memory.pendingSync, false);
   assert.equal(fs.existsSync(path.join(service.project.root, 'chat-history')), false);
   await service.send({ text: '合成后续' }); assert.equal(native.sent[1].additionalContext, undefined);
+});
+
+test('the optional Windows progress observer follows only this foreground send and receives no chat text', async t => {
+  const { service, native } = fixture(t), sent = [];
+  native.immediate = false;
+  // Match the real ChatTransport ownership and acknowledgement contract.
+  Object.assign(native, { child: { pid: 2468 }, ready: true, authChanged: false, authRevision: 0,
+    owned: { has: id => native.threads.has(id) } });
+  native.on('turn', value => native.active.set(value.threadId, value));
+  const win = Object.assign(new EventEmitter(), { webContents: Object.assign(new EventEmitter(), {
+    send: (...args) => sent.push(args),
+  }) });
+  const progress = require('../src/task-progress.cjs').attach({
+    chat: () => service, widget: () => win, shortcut: { register: () => false },
+  });
+  t.after(() => progress.close());
+  service.options.getTaskProgress = () => progress;
+  service.on('state', progress.sync);
+  await service.send({ text: 'SYNTHETIC_PRIVATE_PROMPT' });
+  const threadId = service.threadId, turnId = service.activeTurnId;
+  native.emit('turn', { threadId: 'unrelated', id: turnId, status: 'completed' });
+  native.emit('messageDelta', { threadId: 'unrelated', turnId, itemId: 'other', delta: 'PRIVATE' });
+  assert.deepEqual(sent, [['task-progress', 'working']]);
+  native.emit('messageDelta', { threadId, turnId, itemId: 'reply-' + turnId, delta: 'SYNTHETIC_PRIVATE_REPLY' });
+  native.complete(threadId);
+  assert.deepEqual(sent, ['working', 'writing', 'done'].map(phase => ['task-progress', phase]));
+  assert.equal(native.sent.length, 1);
+  progress.close(); service.options.getTaskProgress = () => null;
+  await service.send({ text: 'SYNTHETIC_SECOND_PROMPT' });
+  native.complete(threadId);
+  assert.deepEqual(sent.slice(3), [['task-progress', null]]);
+  assert.equal(native.sent.length, 2);
 });
 
 test('foreground token accounting is turn scoped, ignores foreign threads and deduplicates late events',async t=>{
@@ -349,4 +381,83 @@ test('failed historical discovery is surfaced and an explicit repair can retry i
   assert.equal(service.getState().desktopProject.reconciliation.discoveryComplete, false); assert.equal(service.getState().desktopProject.reconciliation.failed, 1);
   await service.maintenance({ action: 'repair' });
   assert.equal(attempts, 2); assert.equal(service.getState().health.desktopProject, 'ready');
+});
+
+test('visible messages, partial buffers and broadcasts reject stale or cross-role items', async t => {
+  const { service, native } = fixture(t);
+  native.immediate = false;
+  await service.send({ text: 'first', clientMessageId: 'client-1' });
+  const threadId = service.threadId, old = service.activeTurnId;
+  native.complete(threadId);
+  await service.send({ text: 'second', clientMessageId: 'client-2' });
+  const turnId = service.activeTurnId;
+  const states = [];
+  service.on('state', value => states.push(value));
+  const delta = '{"answer":"FOREIGN_SENTINEL","signals":[]}';
+  for (const [turn, itemId] of [[old, 'old'], ['other', 'other'], [null, 'missing'],
+    [turnId, 'reply-' + old], [turnId, 'client-2'], [turnId, 'client-1']]) {
+    native.emit('messageDelta', { threadId, turnId: turn, itemId, delta });
+    native.emit('message', { threadId, turnId: turn, id: itemId, role: 'assistant', content: [{ text: delta }], completed: true });
+  }
+  native.emit('message', { threadId, turnId, id: 'other', clientId: 'client-1', role: 'user', content: [{ text: delta }] });
+  native.emit('turn', { threadId, id: old, status: 'failed' });
+  assert.equal(service.activeTurnId, turnId);
+  assert.equal(service.activeTurnStatus, 'inProgress');
+  assert.equal(service.clientOperations.get('client-1').turnId, old);
+  native.complete(threadId);
+  native.emit('messageDelta', { threadId, turnId, itemId: 'late', delta });
+  native.emit('turn', { threadId, id: turnId, status: 'inProgress' });
+  assert.equal(service.activeTurnStatus, 'completed');
+  assert.doesNotMatch(JSON.stringify([states, service.messageBuffer, [...service.rawAnswers]]), /FOREIGN_SENTINEL/);
+});
+
+test('unverified early content remains private and a duplicate ID cannot bind two foreground clients', async t => {
+  const { service, native } = fixture(t);
+  await service.send({ text: 'trusted', clientMessageId: 'trusted' });
+  const prior = service.activeTurnId;
+  const states = [];
+  service.on('state', state => states.push(state));
+  native.send = async threadId => {
+    native.emit('messageDelta', { threadId, turnId: prior, itemId: 'stale', delta: 'UNVERIFIED_EARLY' });
+    native.emit('turn', { threadId, id: prior, status: 'completed' });
+    return { threadId, id: prior, status: 'inProgress' };
+  };
+  await assert.rejects(service.send({ text: 'keep my draft', clientMessageId: 'second' }), { executionState: 'unknown' });
+  assert.equal(service.getState().unknownExecution, true);
+  assert.equal(service.getState().draft, 'keep my draft');
+  assert.equal(service.clientOperations.get('second').turnId, null);
+  assert.equal(service.pendingDispatch.clientId, 'second');
+  assert.equal(service.activeTurnId, null);
+  assert.doesNotMatch(JSON.stringify([states, service.messageBuffer, [...service.rawAnswers]]), /UNVERIFIED_EARLY/);
+  assert.equal((await service.prepareClose()).terminalConfirmed, false);
+});
+
+test('reconciliation refuses duplicate history and never binds a pending send to a previous turn', async t => {
+  const { service, native } = fixture(t);
+  await service.send({ text: 'one', clientMessageId: 'first' });
+  const history = native.threads.get(service.threadId);
+  const before = JSON.stringify(service.messageBuffer);
+  history.push({ ...history[0] });
+  await assert.rejects(service._hydrateThread(), { code: 'CHAT_SOURCE_INCOMPLETE' });
+  assert.equal(JSON.stringify(service.messageBuffer), before);
+  history.pop();
+  service.pendingDispatch = { kind: 'send', clientId: 'pending' };
+  history[0].items.push({ id: 'injected', clientId: 'pending', role: 'user', content: [{ text: 'not a fresh turn' }] });
+  await assert.rejects(service._hydrateThread(), { code: 'CHAT_EXECUTION_UNKNOWN' });
+  assert.equal(service.pendingDispatch.clientId, 'pending');
+  assert.equal(JSON.stringify(service.messageBuffer), before);
+});
+
+test('a temporary metadata write failure keeps the service open and a clean retry can close it', async t => {
+  const { service } = fixture(t);
+  await service.send({ text: 'synthetic' });
+  const io = service.io;
+  service.io = Object.create(io);
+  service.io.renameSync = () => { throw new Error('synthetic write failure'); };
+  assert.throws(() => service.close(), { code: 'CHAT_RECOVERY_WRITE_FAILED' });
+  assert.equal(service.closed, false);
+  service.io = io;
+  await service.close();
+  assert.equal(service.closed, true);
+  assert.equal(service.storageError, null);
 });

@@ -203,13 +203,16 @@ test('connector loads the installed read-only runtime beside its payload instead
 test('connector finds trusted running desktops across Windows volumes and moved Mac bundles with minimal PATH', async () => {
   const vectors=[
     {platform:'win32',homeDir:'E:\\用户 空间',main:'Z:\\应用卷\\Codex\\app\\ChatGPT.exe',cli:'Z:\\应用卷\\Codex\\app\\resources\\codex.exe',root:{officialDesktop:true}},
-    {platform:'darwin',homeDir:'/Users/用户 空间',main:'/Volumes/外接 SSD/开发工具/Codex 新版.app/Contents/MacOS/ChatGPT',cli:'/Volumes/外接 SSD/开发工具/Codex 新版.app/Contents/Resources/codex',root:{uid:501,bundleId:'com.openai.codex',bundleExecutable:'ChatGPT'}},
+    {platform:'darwin',homeDir:'/Users/用户 空间',main:'/Volumes/外接 SSD/开发工具/Codex 新版.app/Contents/MacOS/ChatGPT',cli:'/Volumes/外接 SSD/开发工具/Codex 新版.app/Contents/Resources/codex',root:{uid:process.getuid?.() ?? 501,bundleId:'com.openai.codex',bundleExecutable:'ChatGPT'}},
   ];
   for(const {platform,homeDir,main,cli,root} of vectors){
     const options={platform,homeDir,env:{PATH:'',CODEX_HOME:homeDir+'/isolated-profile'},runtime:runtimeFor(platform),readBundle:()=>null,
       fileSystem:{statSync(file){if(file!==cli)throw Error('absent');return {isFile:()=>true};},accessSync(file){assert.equal(file,cli);}},
       queryDesktop:async()=>({known:true,roots:[{...root,path:main}]})};
     assert.equal(await locateCodex(options),cli);
+    if(platform==='darwin' && process.getuid) {
+      await assert.rejects(locateCodex({...options,queryDesktop:async()=>({known:true,roots:[{...root,path:main,uid:root.uid+1}]})}),{code:'CODEX_CLI_MISSING'});
+    }
     await assert.rejects(locateCodex({...options,queryDesktop:async()=>({known:false,roots:[{...root,path:main}]})}),{code:'CODEX_CLI_MISSING'});
     await assert.rejects(locateCodex({...options,queryDesktop:async()=>({known:true,roots:[{...root,path:main,officialDesktop:false,bundleId:'com.openai.chat'}]})}),{code:'CODEX_CLI_MISSING'});
   }

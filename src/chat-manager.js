@@ -27,6 +27,15 @@
     const completed=stages.filter(stage=>plan.some(item=>item.stage===stage&&item.state==='completed')).length;
     return {completed,total:stages.length,stage:value.stage||null,state:value.state||'idle',plan:stages.map(stage=>({stage,state:plan.find(item=>item.stage===stage)?.state||'pending'}))};
   }
+  function maintenanceBatchProgress(value={},now=Date.now()){
+    const batch=value.memoryProgress;
+    if(!batch||!Number.isSafeInteger(batch.total)||batch.total<1||!Number.isSafeInteger(batch.completed)||batch.completed<0||batch.completed>batch.total||!Number.isSafeInteger(batch.current)||batch.current<1||batch.current>batch.total)return {visible:false};
+    const running=['running','inflight'].includes(value.state),step=batch.step==='views'?'views':'sources',remaining=step==='views'||batch.completed<batch.total,phase=!remaining?'completed':running?(batch.phase==='generating'?'generating':'preparing'):value.state||'paused';
+    const started=typeof batch.startedAt==='number'?batch.startedAt:typeof batch.startedAt==='string'?Date.parse(batch.startedAt):NaN;
+    const elapsedMs=running&&remaining&&Number.isFinite(started)&&started>=0&&Number.isFinite(now)&&now>=started?now-started:remaining&&Number.isFinite(batch.elapsedMs)&&batch.elapsedMs>=0?batch.elapsedMs:null;
+    return {visible:true,current:batch.current,total:batch.total,completed:batch.completed,phase,elapsedMs,step};
+  }
+  function elapsedTime(value){if(!Number.isFinite(value)||value<0)return '—';const seconds=Math.floor(value/1000),hours=Math.floor(seconds/3600),minutes=Math.floor(seconds%3600/60);return `${hours?hours+':':''}${String(minutes).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`;}
   function localDay(date){const d=date instanceof Date?date:new Date(date);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');}
   function rangeFilter(range,from,to,now=new Date()){
     if(range==='all')return {};
@@ -42,7 +51,7 @@
     const element=(tag,content,className)=>{const node=document.createElement(tag);if(content!==undefined)node.textContent=content;if(className)node.className=className;return node;};
     const set=(id,value)=>{$(id).textContent=value;};
     const kinds={chat:'日常聊天',maintenance:'换聊整理',dream:'做梦维护'};
-    let active='chat',state=null,initializedBefore=null,usagePage=1,usageResult=null,usageRequest=0,usageLoaded=false;
+    let active='chat',state=null,lastMaintenance=null,initializedBefore=null,usagePage=1,usageResult=null,usageRequest=0,usageLoaded=false;
     let archiveCursor=null,archiveRows=[],archiveResult=null,archiveRequest=0,selectedArchive=null,archiveOffset=0,archivePages=[],archiveNext=null,readRequest=0,metadataSaving=false;const archiveDrafts=new Map();
     const availableModels=new Set();
     const stamp=value=>{if(!value)return t('尚未知晓');const date=new Date(value);return Number.isFinite(date.getTime())?date.toLocaleString(window.MaidI18n?.getLocale?.()||'zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):String(value);};
@@ -69,16 +78,21 @@
       set(prefix+'-turns',number(progress.turns));set(prefix+'-phase',t(progress.phase));
     }
     function renderMaintenance(value={}){
-      const view=maintenanceProgress(value),status=window.MaidChatView.statusText(view.state,t);
+      lastMaintenance=value;
+      const display=window.MaidChatView.maintenancePresentation(value,t),view=maintenanceProgress({...value,state:display.state}),status=window.MaidChatView.statusText(view.state,t);
       set('maintenance-badge',status);$('maintenance-badge').classList.toggle('is-warning',['paused','failed','unknown','repair-required'].includes(view.state));
       set('maintenance-stage-label',view.stage?t(stageNames[view.stage]||view.stage):t('尚无进行中的整理任务'));
       set('maintenance-progress-label',`${view.completed} / ${view.total} · ${t('阶段已完成')}`);$('maintenance-progress').value=view.completed;
-      const reasonLabels={'quota-exhausted':'额度不足，等待恢复后继续。','estimated-budget-exhausted':'估算预算已用完，任务已暂停。','foreground-priority':'先处理当前聊天，稍后继续维护。'};
-      set('maintenance-status',[status,value.reason?t(reasonLabels[value.reason]||'需要核对维护状态后再继续。'):''].filter(Boolean).join(' · '));
-      $('maintenance-stages').replaceChildren(...view.plan.map((item,index)=>{const li=element('li',undefined,item.state==='completed'?'is-completed':item.stage===view.stage?'is-current':'');li.append(element('span',item.state==='completed'?'✓':String(index+1),'stage-number'));const detail=element('div');detail.append(element('strong',t(stageNames[item.stage])),element('small',`${window.MaidChatView.statusText(item.state,t)} · ${t(stageDetails[item.stage])}`));li.append(detail);return li;}));
-      const used=value.used||{},limits=value.limits||{},metrics=[['已预留调用',number(used.calls),number(limits.calls)],['已预留输入',compact(used.input),compact(limits.input)],['已预留输出',compact(used.output),compact(limits.output)],['活动时间',duration(used.activeMs),duration(limits.activeMs)]];
-      $('maintenance-budget').replaceChildren(...metrics.map(([label,actual,limit])=>{const box=element('article',undefined,'budget-card');box.append(element('span',t(label)),element('strong',`${actual} / ${limit}`));return box;}));
-      $('maintenance-stop').disabled=!['running','inflight'].includes(view.state);$('maintenance-resume').disabled=!['paused','failed'].includes(view.state);
+      const batch=maintenanceBatchProgress(value);$('maintenance-batch-progress').hidden=!batch.visible;
+      if(batch.visible){set('maintenance-batch-label',batch.step==='views'?`${t('来源批次已完成')} ${batch.completed} / ${batch.total} · ${t('正在整理记忆视图')}`:`${t('记忆整理批次')} ${batch.current} / ${batch.total} · ${t('已完成批次')} ${batch.completed}`);set('maintenance-batch-phase',t(({preparing:'正在准备',generating:'正在生成',completed:'来源批次已整理完成'})[batch.phase]||window.MaidChatView.statusText(batch.phase)));set('maintenance-batch-elapsed',elapsedTime(batch.elapsedMs));}
+      $('maintenance-time-policy').hidden=value.timePolicy!=='until-stopped';
+      set('maintenance-status',[status,display.detail].filter(Boolean).join(' · '));
+      $('maintenance-stages').replaceChildren(...view.plan.map((item,index)=>{const li=element('li',undefined,item.state==='completed'?'is-completed':item.stage===view.stage?'is-current':'');li.append(element('span',item.state==='completed'?'✓':String(index+1),'stage-number'));const detail=element('div'),itemState=item.stage===view.stage&&view.state==='unknown'&&item.state!=='completed'?'unknown':item.state;detail.append(element('strong',t(stageNames[item.stage])),element('small',`${window.MaidChatView.statusText(itemState,t)} · ${t(stageDetails[item.stage])}`));li.append(detail);return li;}));
+      const used=value.used||{},limits=value.limits||{},metrics=[['已预留调用',number(used.calls),number(limits.calls)],['已预留输入',compact(used.input),compact(limits.input)],['已预留输出',compact(used.output),compact(limits.output)],[value.timePolicy==='until-stopped'?'累计活动时间（仅计量）':'活动时间',duration(used.activeMs),value.timePolicy==='until-stopped'?null:duration(limits.activeMs)]];
+      $('maintenance-budget').replaceChildren(...metrics.map(([label,actual,limit])=>{const box=element('article',undefined,'budget-card');box.append(element('span',t(label)),element('strong',limit===null?actual:`${actual} / ${limit}`));return box;}));
+      $('maintenance-stop').disabled=!['running','inflight'].includes(view.state);$('maintenance-resume').disabled=!['paused','failed','unknown'].includes(view.state);$('maintenance-resume').setAttribute('data-i18n',view.state==='unknown'?'核对并继续整理':'继续整理');set('maintenance-resume',display.resumeLabel);
+      const retry=$('maintenance-retry-unknown');retry.hidden=!display.canRetry;retry.disabled=!display.canRetry||retry.getAttribute('aria-busy')==='true';retry.dataset.taskId=display.retryTaskId||'';retry.dataset.confirmation=display.retryConfirmation;
+      $('memory-reviews-open').disabled=!state?.initialized;
       $('maintenance-checkpoint').disabled=!state?.initialized||!!state?.generating||!!state?.unknownExecution||['running','inflight','unknown'].includes(view.state);
     }
     function render(value){
@@ -175,7 +189,8 @@
     maid.onChatState(render);maid.onState(()=>{if(state)render(state);if(usageResult)drawUsage(usageResult);if(archiveResult)drawArchiveRows();});
     void maid.getChatState().then(render).catch(()=>{});select('chat');
     window.setInterval?.(()=>{if(active==='usage'&&!document.hidden&&state?.initialized)void loadUsage();},5000);
+    window.setInterval?.(()=>{if(active==='maintenance'&&!document.hidden&&lastMaintenance){const batch=maintenanceBatchProgress(lastMaintenance);if(batch.visible)$('maintenance-batch-elapsed').textContent=elapsedTime(batch.elapsedMs);}},1000);
     return {select,render,renderMaintenance,openReference,loadUsage,loadArchives,get active(){return active;}};
   }
-  return {mount,sessionProgress,maintenanceProgress,rangeFilter,number,compact};
+  return {mount,sessionProgress,maintenanceProgress,maintenanceBatchProgress,elapsedTime,rangeFilter,number,compact};
 });

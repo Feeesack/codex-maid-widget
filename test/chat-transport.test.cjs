@@ -112,20 +112,21 @@ for (const variant of ['..', '../macos']) {
     const h = fixture(t); await h.transport.start(); const messages = [], deltas = [], usage = [], turns = [], compact = [];
     h.transport.on('message', value => messages.push(value)); h.transport.on('messageDelta', value => deltas.push(value));
     h.transport.on('usage', value => usage.push(value)); h.transport.on('turn', value => turns.push(value)); h.transport.on('compaction', value => compact.push(value));
+    await h.transport.send('owned', { text: 'synthetic local dispatch' });
     const notify = (method, params) => h.emit({ method, params: { threadId: 'owned', turnId: 'turn-1', ...params } });
     for (const type of ['reasoning', 'commandExecution', 'mcpToolCall', 'fileChange']) notify('item/completed', { item: { id: 'hidden', type, text: 'never retain', summary: ['private'] } });
     notify('item/reasoning/textDelta', { delta: 'never retain' });
-    notify('item/completed', { item: { id: 'm1', type: 'userMessage', content: [{ type: 'text', text: '  exact\n文本  ' }] }, startedAtMs: 123 });
+    notify('item/completed', { item: { id: 'm1', type: 'userMessage', content: [{ type: 'text', text: '  exact\n文本  ' }] }, startedAtMs: Date.now() });
     notify('item/agentMessage/delta', { itemId: 'm2', delta: 'hello' });
     notify('item/completed', { item: { id: 'm2', type: 'agentMessage', text: 'hello', phase: 'final_answer', memoryCitation: { private: 'never retain' } } });
     notify('item/completed', { item: { id: 'cmp', type: 'contextCompaction', summary: 'never retain' } });
     notify('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 3, totalTokens: 4, token: 'secret' }, total: { totalTokens: 44 }, modelContextWindow: 500 } });
-    notify('turn/completed', { turn: { id: 'turn-1', status: 'completed', error: { message: 'private' }, items: [] } });
+    notify('turn/completed', { turn: { id: 'turn-1', status: 'failed', error: { message: 'private' }, items: [] } });
     h.emit({ method: 'item/agentMessage/delta', params: { threadId: 'foreign', turnId: 'turn-1', itemId: 'm3', delta: 'foreign' } });
     assert.equal(messages.length, 2); assert.equal(messages[0].content[0].text, '  exact\n文本  ');
     assert.deepEqual(deltas, [{ threadId: 'owned', turnId: 'turn-1', itemId: 'm2', delta: 'hello' }]);
     assert.equal(usage[0].last.totalTokens, 4); assert.equal(usage[0].total.totalTokens, 44);
-    assert.equal(compact.length, 1); assert.equal(turns[0].status, 'completed');
+    assert.equal(compact.length, 1); assert.equal(turns[0].status, 'failed');
     assert.equal(JSON.stringify({ messages, deltas, usage, turns, compact }).includes('never retain'), false);
   });
 
@@ -280,4 +281,205 @@ for (const variant of ['..', '../macos']) {
     assert.equal(safe[0].status, 'unknown'); assert.equal(safe[0].items[0].content[0].text, '  final\n文本 ');
     assert.equal(safe[0].items.length, 1); assert.equal(JSON.stringify(safe).includes('hidden'), false);
   });
+
+  test(`${variant}: legacy maintenance discovery requires an exact recorded hash and rechecks canonical root`, async t => {
+    let changed = false;
+    const h = fixture(t, { write(message, emit) {
+      if (message.method === 'thread/list') {
+        assert.equal(message.params.cwd, h.root); assert.deepEqual(message.params.sourceKinds, ['appServer']);
+        queueMicrotask(() => emit({ id: message.id, result: { data: [{ id: 'owned', cwd: h.root, preview: 'PRIVATE_NOT_READ' }, { id: 'foreign', cwd: h.home }], nextCursor: null } })); return false;
+      }
+      if (changed && message.method === 'thread/read') { queueMicrotask(() => emit({ id: message.id, result: { thread: { id: message.params.threadId, cwd: h.home } } })); return false; }
+    } });
+    await h.transport.start(); h.transport.owned.delete('owned');
+    const hash = id => crypto.createHash('sha256').update(id).digest('hex');
+    assert.equal(await h.transport.recoverGenerationThread(hash('owned')), 'owned');
+    assert.equal(h.transport.owned.has('owned'), true); assert.equal(h.written.some(row => row.method === 'turn/start' || row.method === 'thread/start'), false);
+    await assert.rejects(h.transport.recoverGenerationThread(hash('foreign')), { code: 'TERMINAL_NOT_CONFIRMED' });
+    h.transport.owned.delete('owned'); changed = true;
+    await assert.rejects(h.transport.recoverGenerationThread(hash('owned')), { code: 'THREAD_SCOPE' }); assert.equal(h.transport.owned.has('owned'), false);
+  });
+
+  test(`${variant}: native RPC diagnostics retain only the exact method and numeric code without server text`, async t => {
+    const h = fixture(t, { write(message, emit) {
+      if (message.method === 'turn/start') { queueMicrotask(() => emit({ id: message.id, error: { code: -32603, message: 'PRIVATE_DIAGNOSTIC_BODY', data: { private: 'PRIVATE_ACCOUNT' } } })); return false; }
+    } });
+    await h.transport.start();
+    await assert.rejects(h.transport.send('owned', { text: 'Synthetic request only' }), error => {
+      assert.equal(error.rpcMethod, 'turn/start'); assert.equal(error.nativeCode, -32603); assert.equal(error.executionState, 'unknown');
+      assert.equal(error.code, 'RPC_ERROR'); assert.equal(JSON.stringify(error).includes('PRIVATE'), false); assert.equal(error.message.includes('PRIVATE'), false); return true;
+    });
+  });
+
+  test(variant + ': stale and conflicting turn acknowledgements fail closed before publication', async t => {
+    const cases = [
+      { turn: { id: 'turn 1' } }, { turn: { id: 't'.repeat(257) } },
+      { turn: { id: 'last' } }, { turn: { id: 'two-back' } },
+      { extra: { threadId: 'foreign' } }, { turn: { threadId: 'foreign' } },
+      { extra: { turnId: 'other' } }, { turn: { turnId: 'other' } },
+      { extra: { clientUserMessageId: 'elsewhere' } }, { turn: { clientMessageId: 'elsewhere' } },
+      { extra: { source: 'remote' } }, { turn: { hostId: 'another' } },
+      { turn: { rootTurnId: 'other-root' } }, { turn: { clientTurnId: 'other-request' } },
+      { turn: { startedAt: 123 } }, { turn: { completedAt: Date.now() } },
+      { turn: { items: [{ threadId: 'elsewhere' }] } }, { turn: { status: 'completed', error: { message: 'hidden' } } },
+      { turn: { status: 'waiting' } }, { envelope: { error: { code: 401 } } },
+      { envelope: { deviceId: 'different' } }, { envelope: { jsonrpc: 'bad' } },
+    ];
+    for (const sample of cases) {
+      const h = fixture(t, { transport: {
+        activeTurns: [{ threadId: 'owned', turnId: 'last', status: 'completed' }],
+        knownTurns: [{ threadId: 'owned', turnId: 'two-back' }],
+      }, write(m, emit) {
+        if (m.method !== 'turn/start') return;
+        emit({ id: m.id, result: { turn: { id: 'new', status: 'inProgress', ...sample.turn }, ...sample.extra }, ...sample.envelope });
+        return false;
+      } });
+      await h.transport.start();
+      const received = [];
+      for (const k of ['turn', 'message', 'messageDelta']) h.transport.on(k, v => received.push(v));
+      await assert.rejects(h.transport.send('owned', { text: 'first', clientMessageId: 'local' }), { executionState: 'unknown' });
+      assert.deepEqual(h.transport.active.get('owned'), { threadId: 'owned', id: null, status: 'unknown' });
+      h.emit({ method: 'turn/completed', params: { threadId: 'owned', turn: { id: 'new', status: 'completed' } } });
+      await assert.rejects(h.transport.send('owned', { text: 'no automatic retry' }), { code: 'UNKNOWN_EXECUTION' });
+      assert.deepEqual(received, []);
+      assert.equal(h.written.filter(m => m.method === 'turn/start').length, 1);
+      h.transport.close();
+    }
+  });
+
+  test(variant + ': only the active pipe, thread, turn and message can advance a live stream', async t => {
+    let n = 0;
+    const h = fixture(t, { write(m, emit) {
+      if (m.method !== 'turn/start') return;
+      emit({ id: m.id, result: { threadId: 'owned', turn: { threadId: 'owned', id: 't:' + (++n), status: 'inProgress' } } });
+      return false;
+    } });
+    await h.transport.start();
+    const seen = [];
+    for (const k of ['turn', 'message', 'messageDelta']) h.transport.on(k, v => seen.push([k, v]));
+    const delta = (turnId, more = {}) => ({ method: 'item/agentMessage/delta',
+      params: { threadId: 'owned', turnId, itemId: 'one', delta: 'component', ...more } });
+    const end = (id, status = 'completed') => ({ method: 'turn/completed', params: { threadId: 'owned', turn: { id, status } } });
+    const item = (id, extra = {}) => ({ method: 'item/completed', params: { threadId: 'owned', turnId: id,
+      item: { id: 'one', type: 'agentMessage', text: 'allowed', ...extra } } });
+    h.emit(delta('t:1')); h.emit(end('t:1'));
+    await h.transport.send('owned', { text: 'synthetic', clientMessageId: 'c1' });
+    h.transport._message({ pid: h.child.pid }, delta('t:1'));
+    for (const extra of [{ delta: '' }, { turnId: null }, { itemId: 'bad id' }, { threadId: 'foreign' },
+      { source: 'remote' }, { accountId: 'elsewhere' }, { deviceId: 'elsewhere' }, { instanceId: 'elsewhere' },
+      { hostId: 'different' }, { isReplay: true }, { clientMessageId: 'stale' }]) h.emit(delta('t:1', extra));
+    h.emit({ ...delta('t:1'), isReplay: true });
+    h.emit({ ...end('t:1'), method: 'turn/started' }); h.emit(end('t:1', 'inProgress'));
+    h.emit(item('t:1', { threadId: 'elsewhere' })); h.emit(item('t:1', { turnId: 'elsewhere' }));
+    h.emit(item('t:1', { clientId: 'c1' })); h.emit(item('foreign'));
+    const now = Date.now();
+    for (const stamps of [{ startedAtMs: 123 }, { completedAtMs: 123 },
+      { startedAtMs: now + 60000 }, { completedAtMs: now + 60000 },
+      { startedAtMs: now, completedAtMs: now - 1 }, { startedAtMs: '123' }, { completedAtMs: 12.5 }]) {
+      const bad = item('t:1');
+      h.emit({ ...bad, params: { ...bad.params, ...stamps } });
+    }
+    const contradictory = item('t:1');
+    h.emit({ ...contradictory, method: 'item/started', params: { ...contradictory.params, completedAtMs: now } });
+    assert.deepEqual(seen, []);
+    h.emit(delta('t:1')); h.emit(item('t:1')); h.emit(delta('t:1')); h.emit(item('t:1'));
+    h.emit(end('t:1')); h.emit(end('t:1')); h.emit(end('t:1', 'failed')); h.emit(delta('t:1', { itemId: 'late' }));
+    assert.deepEqual(seen.map(x => x[0]), ['messageDelta', 'message', 'turn']);
+    assert.equal(h.transport.active.get('owned').status, 'completed');
+    await h.transport.send('owned', { text: 'second', clientMessageId: 'c2' });
+    h.emit({ ...end('t:1', 'inProgress'), method: 'turn/started' });
+    h.emit(delta('t:2')); h.emit(item('t:2')); h.emit(delta('t:1')); h.emit(end('t:1'));
+    assert.equal(seen.length, 3);
+    h.emit(delta('t:2', { itemId: 'two' }));
+    assert.equal(seen.length, 4);
+    h.emit({ method: 'account/updated', params: {} });
+    h.emit(delta('t:2', { itemId: 'two' })); h.emit(end('t:2'));
+    assert.equal(seen.length, 4);
+    assert.equal(h.transport.active.get('owned').status, 'unknown');
+  });
+
+  test(variant + ': current CLI metadata is projected out, item timestamps are checked across frames', async t => {
+    const turn = { id: 'new', rootTurnId: 'new', clientTurnId: null, status: 'inProgress', extraTelemetry: 'PRIVATE_METADATA',
+      startedAt: Math.floor(Date.now() / 1000), completedAt: null, durationMs: null, itemsView: 'full', items: [], error: null };
+    const h = fixture(t, { write(m, emit) {
+      if (m.method !== 'turn/start') return;
+      emit({ id: m.id, result: { turn } });
+      return false;
+    } });
+    await h.transport.start();
+    const events = [];
+    for (const key of ['turn', 'message', 'messageDelta']) h.transport.on(key, e => events.push(e));
+    const result = await h.transport.send('owned', { text: 'synthetic', clientMessageId: 'c1' });
+    assert.equal(result.status, 'inProgress');
+    const now = Date.now(), owner = { threadId: 'owned', turnId: 'new' };
+    const item = { type: 'agentMessage', id: 'answer', text: '', phase: 'final_answer', moderation: null,
+      delivery: null, questions: null, memoryCitation: null, fileEnvironment: { path: 'PRIVATE_METADATA' },
+      extraTelemetry: { count: 2, payload: 'PRIVATE_METADATA' } };
+    const submit = (method, fields, extra) => h.emit({ method, params: { ...owner, item: { ...item, ...fields }, ...extra } });
+    submit('item/started', { startedAtMs: now, completedAtMs: null }, { startedAtMs: now });
+    h.emit({ method: 'item/agentMessage/delta', params: { ...owner, itemId: 'answer', delta: 'part' } });
+    for (const fields of [{ startedAtMs: 42 }, { completedAtMs: now + 60000 }, { startedAtMs: 'invalid' },
+      { delivery: 'async' }, { moderation: { moderated: true, display: { mode: 'hide' } } }])
+      submit('item/completed', { ...fields, text: 'STALE' }, { completedAtMs: now });
+    submit('item/completed', { text: 'STALE' }, { completedAtMs: now - 1 });
+    assert.equal(events.length, 2);
+    submit('item/completed', { text: 'final', startedAtMs: now, completedAtMs: now + 1 },
+      { completedAtMs: now + 1, contentTokenCount: 23 });
+    h.emit({ method: 'turn/completed', params: { threadId: 'owned', turn: { ...turn, status: 'completed',
+      completedAt: Math.floor(Date.now() / 1000), durationMs: 1 } } });
+    assert.equal(events.length, 4);
+    assert.equal(events[2].content[0].text, 'final');
+    assert.equal(events[3].status, 'completed');
+    assert.doesNotMatch(JSON.stringify(events), /STALE|PRIVATE_METADATA|contentTokenCount|fileEnvironment/);
+  });
+
+  test(variant + ': recovered native history prevents reuse without a new history request', async t => {
+    const h = fixture(t, { write(m, emit) {
+      if (m.method !== 'thread/turns/list') return;
+      emit({ id: m.id, result: { data: [{ id: 'turn-1', status: 'completed', items: [] }], nextCursor: null } });
+      return false;
+    } });
+    await h.transport.start();
+    await h.transport.readOwnThread('owned', { kind: 'thread/turns/list' });
+    await assert.rejects(h.transport.send('owned', { text: 'no reuse' }), { executionState: 'unknown' });
+    assert.equal(h.written.filter(m => m.method === 'thread/turns/list').length, 1);
+  });
+
+  test(variant + ': an account change during the same RPC invalidates a matching late reply', async t => {
+    const h = fixture(t, { write(m, emit) {
+      if (m.method !== 'turn/start') return;
+      emit({ method: 'account/updated', params: {} });
+      emit({ id: m.id, result: { turn: { id: 'late', status: 'inProgress' } } });
+      return false;
+    } });
+    await h.transport.start();
+    await assert.rejects(h.transport.send('owned', { text: 'no adoption' }), { executionState: 'unknown' });
+    assert.equal(h.transport.active.get('owned').id, null);
+    assert.equal(h.transport.streams.size, 0);
+  });
+
+  test(variant + ': an inconsistent or overflowing pre-acknowledgement stream cannot leak a partial answer', async t => {
+    const start = (id, status = 'inProgress') => ({
+      method: status === 'inProgress' ? 'turn/started' : 'turn/completed', params: { threadId: 'owned', turn: { id, status } },
+    });
+    const pending = { method: 'item/agentMessage/delta', params: { threadId: 'owned', turnId: 'new', itemId: 'answer', delta: 'HIDDEN' } };
+    for (const before of [[start('other')], [start('new', 'failed'), start('new', 'completed')],
+      [start('new', 'completed'), start('new')], Array(129).fill(pending)]) {
+      const h = fixture(t, { write(m, emit) {
+        if (m.method !== 'turn/start') return;
+        emit(pending);
+        for (const message of before) emit(message);
+        emit({ id: m.id, result: { turn: { id: 'new', status: 'inProgress' } } });
+        return false;
+      } });
+      await h.transport.start();
+      const events = [];
+      for (const kind of ['turn', 'message', 'messageDelta']) h.transport.on(kind, e => events.push(e));
+      await assert.rejects(h.transport.send('owned', { text: 'local' }), { executionState: 'unknown' });
+      assert.deepEqual(events, []);
+      assert.equal(h.transport.streams.size, 0);
+      assert.equal(h.transport.active.get('owned').id, null);
+    }
+  });
+
 }

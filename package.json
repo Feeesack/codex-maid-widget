@@ -1,8 +1,9 @@
 {
   "name": "codex-maid-widget",
-  "version": "0.5.15",
+  "version": "0.5.40",
   "description": "Codex 女仆额度桌面挂件 · 透明悬浮、真实额度与本地用量",
   "main": "src/entry.cjs",
+  "desktopName": "io.github.feeesack.CodexMaidWidget.desktop",
   "private": true,
   "license": "MIT",
   "author": "Codex Maid Widget contributors",
@@ -19,14 +20,16 @@
     "profile:background": "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/profile-background.ps1",
     "icons": "electron scripts/render-icons.cjs",
     "build": "node scripts/build.cjs",
+    "build:linux": "node distribution/linux/build.cjs",
+    "check:linux": "bash distribution/linux/check.sh",
     "probe": "node scripts/probe-codex.cjs",
     "icons:clean-background": "electron scripts/clean-icon-background.cjs"
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",
-    "electron": "44.7.2"
+    "electron": "44.10.0"
   },
   "dependencies": {
-    "@huggingface/transformers": "3.8.1"
+    "@huggingface/transformers": "4.3.2"
   }
 }

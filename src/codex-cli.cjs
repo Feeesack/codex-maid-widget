@@ -110,8 +110,17 @@ function findCodexCandidate(explicitPath, { platform = process.platform, env = p
   for (const directory of (environmentValue(env, 'PATH', platform) || '').split(platform === 'win32' ? ';' : ':').filter(Boolean)) {
     for (const name of names) {
       const candidate = paths.join(directory.replace(/^"|"$/g, ''), name);
+      if (platform === 'linux' && !paths.isAbsolute(candidate)) continue;
       if (usable(candidate)) return candidate;
     }
+  }
+  if (platform === 'linux') {
+    // .desktop launches do not source the user's shell setup. Do not scan
+    // version-manager trees or run a login shell to discover executables.
+    const home = homedir ?? env.HOME ?? os.homedir();
+    const candidates = ['/usr/local/bin/codex', '/usr/bin/codex', '/snap/bin/codex'];
+    if (paths.isAbsolute(home)) candidates.unshift(paths.join(home, '.local/bin/codex'));
+    for (const candidate of candidates) if (usable(candidate)) return candidate;
   }
   const localAppData = environmentValue(env, 'LOCALAPPDATA', platform);
   if (platform === 'win32' && safeWindowsRoot(localAppData)) {

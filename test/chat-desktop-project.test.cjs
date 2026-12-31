@@ -21,6 +21,7 @@ for (const variant of ['..', '../macos']) {
     if (!options.unregistered) save(state);
     const native = { id: 'native-widget', name: '桌宠项目', roots: [{ path: root }], metadata: {} };
     const calls = [], threads = new Map([['owned', { id: 'owned', cwd: root, projectId: null }]]);
+    let nextTurn = 0;
     const request = async (method, params) => {
       calls.push({ method, params });
       if (options.request) { const result = await options.request(method, params); if (result !== undefined) return result; }
@@ -31,7 +32,7 @@ for (const variant of ['..', '../macos']) {
       if (method === 'thread/start') { const thread = { id: 'created', cwd: root, projectId: params.projectId, createdAt: 1 }; threads.set(thread.id, thread); return { thread }; }
       if (method === 'thread/name/set') { threads.get(params.threadId).name = params.name; return {}; }
       if (method === 'thread/resume') return { thread: threads.get(params.threadId) };
-      if (method === 'turn/start') return { turn: { id: 'turn', status: 'inProgress' } };
+      if (method === 'turn/start') return { turn: { id: 'turn-' + ++nextTurn, status: 'inProgress' } };
       return {};
     };
     const binding = new DesktopProjectBinding({ projectRoot: root, codexHome: home, env: {}, home: base,
@@ -130,6 +131,83 @@ for (const variant of ['..', '../macos']) {
     await assert.rejects(h.transport.startThread(), { code: 'THREAD_SCOPE', executionState: 'unknown' });
     assert.equal(h.transport.unknownCreation, true); assert.equal(h.transport.owned.has('wrong'), false);
     assert.equal(h.calls.some(call => call.method === 'turn/start'), false);
+  });
+
+  test(`${variant}: a verified fresh project receipt dispatches one first turn without reading its unpersisted rollout`, async t => {
+    const h = fixture(t, { request: async (method, params) => {
+      if (method === 'thread/read' && params.threadId === 'created' && !h.calls.some(call => call.method === 'turn/start'))
+        throw Object.assign(new Error('Synthetic rollout not persisted'), { code: 'RPC_ERROR', executionState: 'unknown' });
+    } });
+    const created = await h.transport.startThread();
+    assert.equal(created.projectAssigned, true); assert.equal(h.transport.freshThreadProjects.size, 1);
+    const first = await h.transport.send(created.threadId, { text: 'Synthetic first maintenance request' });
+    assert.equal(h.calls.filter(call => call.method === 'turn/start').length, 1);
+    assert.equal(h.calls.filter(call => call.method === 'thread/read').length, 0);
+    assert.equal(h.calls.filter(call => call.method === 'thread/metadata/update').length, 0);
+    assert.equal(h.transport.freshThreadProjects.size, 0);
+    h.transport._message(h.transport.child, { method: 'turn/completed', params: {
+      threadId: created.threadId, turn: { id: first.id, status: 'completed' } } });
+    const second = await h.transport.send(created.threadId, { text: 'Synthetic continued maintenance request' });
+    assert.notEqual(first.id, second.id);
+    assert.equal(h.calls.filter(call => call.method === 'turn/start').length, 2);
+    assert.equal(h.calls.filter(call => call.method === 'thread/read').length, 1);
+  });
+
+  test(`${variant}: a fresh start's project binding remains authoritative when blank metadata has not persisted it yet`, async t => {
+    const h = fixture(t, { request: async (method, params) => {
+      if (method === 'thread/start') {
+        const acknowledged = { id: 'blank-created', cwd: h.root, projectId: params.projectId, createdAt: 1 };
+        h.threads.set(acknowledged.id, { ...acknowledged, projectId: null });
+        return { thread: acknowledged };
+      }
+      if (method === 'thread/metadata/update') throw Object.assign(new Error('Synthetic rollout absent'), { code: 'RPC_ERROR', executionState: 'unknown', rpcMethod: method, nativeCode: -32603 });
+    } });
+    const created = await h.transport.startThread();
+    await h.transport.send(created.threadId, { text: 'Synthetic first request on blank native metadata' });
+    assert.equal(h.calls.filter(call => call.method === 'turn/start').length, 1);
+    assert.equal(h.calls.filter(call => call.method === 'thread/read' || call.method === 'thread/metadata/update').length, 0);
+    assert.equal(h.transport.freshThreadProjects.size, 0);
+  });
+
+  test(`${variant}: reconnect, account changes and resume invalidate a fresh project receipt`, async t => {
+    for (const invalidate of ['release', 'account', 'resume']) {
+      const h = fixture(t, { request: async method => {
+        if (method === 'thread/read') throw Object.assign(new Error('Synthetic missing rollout'), { code: 'RPC_ERROR', executionState: 'unknown' });
+      } });
+      await h.transport.startThread(); assert.equal(h.transport.freshThreadProjects.size, 1);
+      if (invalidate === 'release') { h.transport._release(h.transport.child, { code: 'RECONNECT' }); h.transport.child = {}; h.transport.ready = true; }
+      if (invalidate === 'account') h.transport._message(h.transport.child, { method: 'account/updated', params: {} });
+      if (invalidate === 'resume') await assert.rejects(h.transport.resumeThread('created'), { code: 'RPC_ERROR' });
+      assert.equal(h.transport.freshThreadProjects.size, 0);
+      await assert.rejects(h.transport.send('created', { text: 'Synthetic never dispatched' }), { code: 'RPC_ERROR', executionState: 'not-executed' });
+      assert.equal(h.calls.filter(call => call.method === 'turn/start').length, 0);
+    }
+  });
+
+  test(`${variant}: a fresh receipt cannot skip a changed project binding and an actual lost turn acknowledgement stays unknown`, async t => {
+    const changed = fixture(t); await changed.transport.startThread(); changed.native.id = 'other-native';
+    await assert.rejects(changed.transport.send('created', { text: 'Synthetic changed-project request' }), { code: 'CHAT_DESKTOP_THREAD_PROJECT_CONFLICT', executionState: 'not-executed' });
+    assert.equal(changed.calls.filter(call => call.method === 'turn/start').length, 0);
+    const lost = fixture(t, { request: async method => {
+      if (method === 'turn/start') throw Object.assign(new Error('Synthetic lost acknowledgement'), { code: 'RPC_ERROR', executionState: 'unknown' });
+    } });
+    await lost.transport.startThread();
+    await assert.rejects(lost.transport.send('created', { text: 'Synthetic uncertain turn' }), { code: 'RPC_ERROR', executionState: 'unknown' });
+    await assert.rejects(lost.transport.send('created', { text: 'Synthetic no replay' }), { code: 'UNKNOWN_EXECUTION' });
+    assert.equal(lost.calls.filter(call => call.method === 'turn/start').length, 1);
+    assert.equal(lost.transport.active.get('created').status, 'unknown');
+  });
+
+  test(`${variant}: an existing owned thread's metadata update failure cannot be reported as an executed turn`, async t => {
+    const h = fixture(t, { request: async method => {
+      if (method === 'thread/metadata/update') throw Object.assign(new Error('PRIVATE_NATIVE_DIAGNOSTIC'), { code: 'RPC_ERROR', executionState: 'unknown', rpcMethod: method, nativeCode: -32603 });
+    } });
+    await assert.rejects(h.transport.send('owned', { text: 'Synthetic existing project preflight' }), error => {
+      assert.equal(error.code, 'RPC_ERROR'); assert.equal(error.executionState, 'not-executed'); assert.equal(error.rpcMethod, 'thread/metadata/update'); assert.equal(error.nativeCode, -32603);
+      assert.equal(JSON.stringify(error).includes('PRIVATE'), false); assert.equal(error.message.includes('PRIVATE'), false); return true;
+    });
+    assert.equal(h.calls.filter(call => call.method === 'thread/metadata/update').length, 1);
+    assert.equal(h.calls.filter(call => call.method === 'turn/start').length, 0); assert.equal(h.transport.active.has('owned'), false);
   });
 
   test(`${variant}: metadata-only reconciliation includes archived threads and rejects foreign or changed roots`, async t => {

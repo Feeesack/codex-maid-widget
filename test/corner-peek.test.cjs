@@ -79,11 +79,12 @@ for (const [platform, modulePath] of [['Windows', '../src/settings.cjs'], ['macO
   });
   test(platform + ': the renderer fallback respects saved peek amounts while supplied visual poses remain authoritative', () => {
     const source = fs.readFileSync(path.join(__dirname, path.dirname(modulePath), 'widget.js'), 'utf8');
-    const start = source.indexOf('function applyVisualPose('), end = source.indexOf('function fit()', start);
+    const start = source.indexOf('function canvasScale('), end = source.indexOf('function fit()', start);
     assert.ok(start >= 0 && end > start);
     const properties = {}, classes = {}, holds = [];
     const widget = { style: { setProperty(key, value) { properties[key] = value; } }, classList: { toggle(key, value) { classes[key] = value; } } };
-    const context = { innerWidth: 228, $: id => { assert.equal(id, 'widget'); return widget; }, clearBounceMotion: held => holds.push(held) };
+    const context = { innerWidth: 228, window: { innerHeight: 288 },
+      $: id => { assert.equal(id, 'widget'); return widget; }, clearBounceMotion: held => holds.push(held) };
     vm.runInNewContext(source.slice(start, end) + '\nglobalThis.apply = applyVisualPose;', context);
     const check = (corner, settings, expected, peeking = true) => {
       context.apply({ settings, cornerDock: { corner, peeking } });
@@ -105,6 +106,17 @@ for (const [platform, modulePath] of [['Windows', '../src/settings.cjs'], ['macO
     assert.ok(Math.abs(parseFloat(properties['--visual-offset-y']) - 56) < 1e-10);
     assert.equal(classes['is-moving'], true);
     assert.deepEqual(holds, [true]);
+    // An expanded canvas can be height-constrained by the native viewport.
+    // The renderer must apply the same measured scale to both offset axes.
+    context.apply({ bubbleLayout: { width: 456, height: 550, factor: 0.6 },
+      visualPose: { offset: { x: 12, y: 28 }, moving: false } });
+    assert.equal(parseFloat(properties['--visual-offset-x']), 24);
+    assert.equal(parseFloat(properties['--visual-offset-y']), 56);
+    context.window.innerHeight = 220;
+    context.apply({ bubbleLayout: { width: 456, height: 550, factor: 0.6 },
+      visualPose: { offset: { x: 12, y: 28 }, moving: false } });
+    assert.equal(parseFloat(properties['--visual-offset-x']), 30);
+    assert.equal(parseFloat(properties['--visual-offset-y']), 70);
   });
   test(platform + ': the sandbox bridge sends preview drafts and explicit cancellation through their own IPC channel', async () => {
     const calls = []; let bridge;

@@ -86,6 +86,8 @@ function harness(variant, { manuallyHidden = false, deferredLoads = false } = {}
     settings, source: backend, tray, controlServer: control, library, settingsWindow,
     timer: { marker: 'existing quota refresh timer' }, desktopMonitor: { marker: 'existing desktop monitor' },
     stopAuthWatch: { marker: 'existing watcher cleanup' }, host,
+    desktopArea: null,
+    savedDesktopBounds: ({ position }) => ({ area: globals.screen.getPrimaryDisplay().workArea, bounds: { ...position, ...globals.dimensions() } }),
     dimensions: () => ({ width: 228, height: 288 }),
     configureWidgetWorkspace(win) { configured.push(win); },
     setWidgetPosition(x, y) { context.widget.setBounds({ x, y, width: 228, height: 288 }); },

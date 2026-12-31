@@ -1,7 +1,7 @@
 name: Source checks
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -9,9 +9,11 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -22,11 +24,24 @@ jobs:
       # Cold PowerShell/.NET native fixtures share the hosted runner's CPU and
       # compiler resources. Keep every test and its existing timeout, and avoid
       # starting all test files concurrently on the first Windows boot.
-      - run: node --test --test-concurrency=1 test/*.test.cjs
-      - run: node --test distribution/test/*.test.cjs distribution/integration/test/*.test.cjs
+      - name: Check Windows sources in a disposable profile
+        shell: pwsh
+        run: |
+          $base = Join-Path $env:RUNNER_TEMP '挂件 profile'
+          foreach ($name in 'HOME','APPDATA','LOCALAPPDATA','CODEX_HOME','CODEX_MAID_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME') {
+            $dir = Join-Path $base $name
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Set-Item -LiteralPath "Env:$name" -Value $dir
+          }
+          $env:USERPROFILE = $env:HOME
+          node --test --test-concurrency=1 test/*.test.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test --test-concurrency=1 distribution/test/*.test.cjs distribution/integration/test/*.test.cjs
       - name: Prepare hosted Windows display for the full DPI matrix
         run: ./scripts/configure-ci-display.ps1
       - run: npm run smoke
+        env:
+          CODEX_MAID_SCREENSHOTS: ${{ runner.temp }}/maid-smoke
       - run: npm run check:native
       - run: npm run check:drag-dpi
       - run: npm run check:window
@@ -49,28 +64,79 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Windows-x64-installer
+          compression-level: 0
           retention-days: 7
           if-no-files-found: error
           path: |
             release/installers/*-windows-x64-setup.exe
             release/installers/*-windows-x64-setup.exe.sha256
-  macos:
-    runs-on: macos-15
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: macos
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: macos/package-lock.json
-      - run: node ../distribution/check-versions.cjs
+      - run: node distribution/check-versions.cjs
       - run: npm ci
       - run: node scripts/prepare-chat-semantic.cjs --download
-      - run: npm test
-      - run: npm run smoke
-      - run: npm run check:native
-      - run: npm run check:follow
+      - name: Check Ubuntu sources in a disposable profile
+        run: |
+          HOME="$(mktemp -d "$RUNNER_TEMP/maid-home.XXXXXXXX")"
+          export HOME
+          export CODEX_HOME="$HOME/模拟 Codex" CODEX_MAID_HOME="$HOME/挂件 数据"
+          export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data" XDG_CACHE_HOME="$HOME/cache"
+          mkdir -p "$CODEX_HOME" "$CODEX_MAID_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+          node --test --test-concurrency=1 test/*.test.cjs
+          node --test --test-concurrency=1 distribution/test/*.test.cjs distribution/integration/test/*.test.cjs
+      - name: Build Ubuntu preview and verify checksum
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          npm run build:linux
+          (cd release/linux && sha256sum --check *.deb.sha256)
+      - name: Install preview and isolated desktop test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ./release/linux/*.deb \
+            dbus-daemon desktop-file-utils fonts-noto-cjk libglib2.0-bin openbox python3-dbus python3-gi \
+            scrot x11-utils xauth xcompmgr xdotool xvfb
+      - name: Exercise the installed app in a private X11 session
+        run: CODEX_MAID_TEST_OUTPUT="$RUNNER_TEMP/ubuntu-widget" npm run check:linux
+      - name: Exercise the installed native model runtime
+        run: ELECTRON_RUN_AS_NODE=1 /usr/bin/codex-maid-widget "$PWD/distribution/linux/check-runtime.cjs"
+      - name: Check removal
+        run: |
+          sudo apt-get purge -y codex-maid-widget
+          test ! -e /opt/codex-maid-widget
+          test ! -e /usr/bin/codex-maid-widget
+          test ! -e /etc/apparmor.d/codex-maid-widget
+      - name: Preserve the tested Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ubuntu-24.04-amd64-preview
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            release/linux/*.deb
+            release/linux/*.deb.sha256
+      - name: Preserve synthetic X11 screenshots separately
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ubuntu-X11-screenshots
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/ubuntu-widget/demo*.png
+  macos:
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/macos.yml
+    with:
+      validate_only: ${{ github.event_name == 'pull_request' }}

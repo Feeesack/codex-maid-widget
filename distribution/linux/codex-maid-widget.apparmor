@@ -1,0 +1,9 @@
+# Ubuntu 24.04 restricts unprivileged user namespaces. Allow Chromium to
+# create its sandbox only at the fixed, root-owned application path.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile codex-maid-widget /opt/codex-maid-widget/codex-maid-widget flags=(unconfined) {
+  userns,
+  include if exists <local/codex-maid-widget>
+}

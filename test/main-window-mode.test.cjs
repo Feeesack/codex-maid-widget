@@ -31,7 +31,7 @@ function controller(variant, options = {}) {
   let persisted = { sizeBaseline: 2, scale: 1, followCodex: false, peekBottomPercent: 100, position: { ...desktopPosition }, ...options.settings };
   let temporary, controlRecord, route, mode, trayTemplate = [], cursor = { x: 400, y: 300 }, visible = true, top, failCommit = false;
   let desktopArea = { ...workArea }, opacity = 1, dpiFactor = 1.5;
-  let bounds = { ...persisted.position, width: Math.round(228 * persisted.scale), height: Math.round(288 * persisted.scale) };
+  let bounds;
   const writes = [], calls = [], broadcasts = [], settingsBroadcasts = [], timers = new Map();
   let timerId = 0, now = 10000, intervalStarts = 0;
   const FakeDate = class extends Date { static now() { return now; } };
@@ -79,6 +79,9 @@ function controller(variant, options = {}) {
     async detachChild() { return { known: true, ok: true, parented: false }; },
     async positionChild(_handle, _host, value) { calls.push({ kind: 'native-child', ...plain(value) }); return { known: true, ok: true, parented: true }; },
   });
+  const initialSize = geometry.widgetDimensions(persisted.scale, persisted.bubbleScale);
+  const initialPoint = persisted.position || {x:workArea.width - initialSize.width, y:workArea.height - initialSize.height};
+  bounds = { ...initialPoint, ...initialSize };
   const windowMode = loadModule('window-mode.cjs', {
     './window-containment.cjs': containment,
     './window-visibility.cjs': visibility,
@@ -333,6 +336,38 @@ for (const variant of variants) {
     assert.deepEqual(control.persisted.position, desktopPosition);
   });
 
+  test(`${variant.name}: changing sides in a host preserves the independent desktop anchor across restart`, async t => {
+    for (const [x, mirror] of [[842, true], [852, false]]) {
+      const control = controller(variant);
+      t.after(() => control.close()); await control.settle();
+      dragTo(control, x, 240);
+      control.patch({bubbleScale:1.4});
+      const expanded = control.bounds;
+      control.patch({stayInCodexWindow:true}); await control.settle();
+      const area = control.mode.getArea();
+      dragTo(control, mirror ? area.x + area.width - 313 - 48 : area.x + 48, area.y + 70);
+      assert.equal(control.state().settings.mirror, !mirror);
+      assert.deepEqual(control.persisted.position, {x:expanded.x, y:expanded.y});
+      const restarted = controller(variant, {settings:control.persisted});
+      t.after(() => restarted.close()); await restarted.settle();
+      for (const item of [control, restarted]) {
+        item.patch({bubbleScale:1});
+        item.patch({stayInCodexWindow:false});
+        await item.settle();
+        assert.deepEqual(item.bounds, {x, y:240, width:228, height:288});
+        assert.equal(item.state().settings.mirror, mirror);
+      }
+    }
+  });
+
+  test(`${variant.name}: a bubble resize in the host restores an unplaced desktop widget at the bottom right`, async t => {
+    const control = controller(variant, {settings:{position:null, bubbleScale:1.4}});
+    t.after(() => control.close()); await control.settle();
+    control.patch({stayInCodexWindow:true}); await control.settle();
+    control.patch({bubbleScale:1}); control.patch({stayInCodexWindow:false}); await control.settle();
+    assert.deepEqual(control.bounds, {x:workArea.width - 228, y:workArea.height - 288, width:228, height:288});
+  });
+
   for (const contained of [false, true]) {
     const modeLabel = contained ? 'inside the host' : 'on the desktop';
     const point = control => {
@@ -343,6 +378,58 @@ for (const variant of variants) {
       assert.ok(Math.abs(actual.x - expected.x) < 0.00001 && Math.abs(actual.y - expected.y) < 0.00001,
         `${message}: ${JSON.stringify(actual)} vs ${JSON.stringify(expected)}`);
     };
+    test(`${variant.name}: resizing the bubble holds both companion anchors ${modeLabel}`, async t => {
+      const control = controller(variant, {settings:{stayInCodexWindow:contained}});
+      t.after(() => control.close()); await control.settle();
+      const area = contained ? control.mode.getArea() : workArea;
+      for (const mirror of [false, true]) {
+        const x = mirror ? area.x + 48 : area.x + area.width - 228 - 48, y = area.y + 110;
+        dragTo(control, x, y);
+        const before = control.bounds, writes = control.writes.length;
+        assert.equal(control.state().settings.mirror, mirror);
+        assert.deepEqual(before, {x,y,width:228,height:288});
+        for (const invalid of [.79, 1.41, Infinity, NaN, true, null, '1']) {
+          assert.throws(() => control.appearance({bubbleScale:invalid}), /无效的外观预览参数/);
+        }
+        const large = {x:mirror ? x : x - 85, y:y - 59, width:313, height:347};
+        for (const draft of [1.4, .8, 1, 1.4]) {
+          const view = control.appearance({bubbleScale:draft});
+          assert.equal(view.settings.bubbleScale, 1);
+          assert.equal(view.bubbleLayout.bubbleScale, draft);
+          assert.deepEqual(control.bounds, draft > 1 ? large : before);
+          assert.equal(control.writes.length, writes);
+        }
+        control.appearance(null); assert.deepEqual(control.bounds, before);
+        control.appearance({bubbleScale:1.4});
+        control.failNextCommit();
+        assert.throws(() => control.patch({bubbleScale:1.4}), /isolated settings commit failure/);
+        assert.deepEqual(control.bounds, before);
+        assert.equal(control.state().bubbleLayout.bubbleScale, 1);
+        control.patch({bubbleScale:1.4});
+        assert.deepEqual(control.bounds, large, 'direct IPC and preview have the same anchor');
+        assert.equal(control.persisted.scale, 1);
+        control.patch({bubbleScale:1});
+        assert.deepEqual(control.bounds, before);
+        assert.equal(control.state().settings.mirror, mirror);
+        assert.equal(control.writes.length, writes + 2);
+      }
+    });
+
+    test(`${variant.name}: a bubble draft survives drag, then cancel restores the saved size ${modeLabel}`, async t => {
+      const control = controller(variant, {settings:{stayInCodexWindow:contained}});
+      t.after(() => control.close()); await control.settle();
+      const area = contained ? control.mode.getArea() : workArea;
+      control.appearance({bubbleScale:1.4});
+      const x = area.x + area.width - 313 - 42, y = area.y + 48;
+      dragTo(control, x, y);
+      assert.deepEqual(control.bounds, {x,y,width:313,height:347});
+      control.appearance(null);
+      assert.deepEqual(control.bounds, {x:x + 85, y:y + 59, width:228, height:288});
+      assert.equal(control.persisted.bubbleScale, 1);
+      if (contained) assert.deepEqual(control.persisted.position, desktopPosition);
+      else assert.deepEqual(control.persisted.position, {x:x + 85, y:y + 59});
+    });
+
     test(`${variant.name}: appearance drafts resize and fade the real surface without saving or drifting its corner ${modeLabel}`, async t => {
       const control = controller(variant, { settings: { peekAtCorners: true, stayInCodexWindow: contained } });
       t.after(() => control.close()); await control.settle();

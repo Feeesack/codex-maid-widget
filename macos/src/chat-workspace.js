@@ -6,6 +6,7 @@
   const element=(tag,text)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node;};
   const error=(target,value)=>{$(target).textContent=value?.message||t(String(value));};
   const asMessages=value=>Array.isArray(value)?value:value?.messages||[];
+  let reviewRows=[],reviewNext=null,reviewTotal=0,reviewListBusy=false,reviewListRequest=0,reviewReadRequest=0,reviewSelection=null,reviewDetail=null,reviewProject=null;
   function syncDraft(){localEdited=true;composerRevision++;void maid.setChatDraft({scope:'chat',text:[...parts.map(part=>part.text??`[${t('图片')}：${part.name||''}]`),$('manager-chat-input').value].join('\n')}).catch(value=>error('manager-status',value));}
   function composer(){
     $('composer-parts').replaceChildren(...parts.map((part,index)=>{
@@ -48,6 +49,8 @@
   $('messages-latest').addEventListener('click',()=>{pageOffset=null;if(state)render(state);});
   function render(value){
     state=value;if(!value)return;
+    const project=value.project?.id||value.project?.directory||value.project?.folder||null;
+    if(project!==reviewProject){reviewProject=project;reviewListRequest++;reviewReadRequest++;reviewRows=[];reviewSelection=null;reviewDetail=null;$('memory-reviews').hidden=true;$('memory-review-detail').hidden=true;$('memory-review-list').replaceChildren();}
     if(value.ready&&!modelsLoaded){modelsLoaded=true;void modelControls?.load();}
     const connecting=value.connecting||value.connection?.state==='connecting',checking=reconciling||value.reconciling===true;
     $('connection-label').textContent=t(connecting?'正在连接':value.ready?'可以聊天':'需要处理');
@@ -76,7 +79,45 @@
   $('history-refresh').addEventListener('click',()=>void listHistory(true));$('history-more').addEventListener('click',()=>void listHistory());$('history-messages-more').addEventListener('click',()=>{if(historyNext===null)return;historyPrevious.push(historyOffset);historyOffset=historyNext;void readHistory();});$('history-messages-previous').addEventListener('click',()=>{historyOffset=historyPrevious.pop()??0;void readHistory();});$('source-open').addEventListener('click',()=>void openReference($('source-reference').value.trim()));
   }
   function renderMaintenance(value){$('maintenance-status').textContent=[view.statusText(value.state||'not-ready',t),view.statusText(value.stage,t),value.reason||''].filter(Boolean).join(' · ');$('maintenance-stages').replaceChildren(...(value.plan||value.stages||[]).map(item=>element('li',`${view.statusText(item.stage||item.name,t)} · ${view.statusText(item.state,t)}`)));const used=value.used||{},limits=value.limits||value.budget||{};$('maintenance-budget').textContent=[['模型调用',used.calls,limits.calls],['输入tokens',used.input,limits.input],['输出tokens',used.output,limits.output],['活动时间（毫秒）',used.activeMs,limits.activeMs]].filter(([,actual,limit])=>actual!==undefined||limit!==undefined).map(([label,actual,limit])=>`${t(label)}：${actual??'—'} / ${limit??'—'}`).join('\n');$('maintenance-stop').disabled=!['running','inflight'].includes(value.state);$('maintenance-resume').disabled=!['paused','failed'].includes(value.state);}
-  for(const [id,command]of [['maintenance-checkpoint','checkpoint'],['maintenance-stop','stop'],['maintenance-resume','resume'],['maintenance-repair','repair']])$(id).addEventListener('click',async()=>{try{(window.MaidChatManager?.renderMaintenance||renderMaintenance)(await maid.chatMaintenance({action:command}));render(await maid.getChatState());}catch(value){error('maintenance-status',value);}});
+  for(const [id,command]of [['maintenance-checkpoint','checkpoint'],['maintenance-stop','stop'],['maintenance-resume','resume'],['maintenance-repair','repair']])$(id).addEventListener('click',async()=>{try{(window.MaidChatManager?.renderMaintenance||renderMaintenance)(await maid.chatMaintenance({action:command}));render(await maid.getChatState());}catch(value){try{render(await maid.getChatState());}catch{}if(!view.maintenancePresentation(state?.maintenance||{},t).canRetry)$('maintenance-status').textContent=view.maintenanceErrorText(value,t,state?.maintenance);}});
+  $('maintenance-retry-unknown').addEventListener('click',async()=>{
+    const button=$('maintenance-retry-unknown'),taskId=button.dataset.taskId;
+    if(button.hidden||button.disabled||button.getAttribute('aria-busy')==='true'||!taskId||!button.dataset.confirmation)return;
+    if(!window.confirm(button.dataset.confirmation))return;
+    button.setAttribute('aria-busy','true');button.disabled=true;
+    let failure='';
+    try{(window.MaidChatManager?.renderMaintenance||renderMaintenance)(await maid.chatMaintenance({action:'retry-unknown',taskId,acknowledgeDuplicateUsage:true}));render(await maid.getChatState());}
+    catch(value){failure=value;}
+    finally{
+      button.removeAttribute('aria-busy');
+      try{render(await maid.getChatState());}catch{}
+      if(failure&&!view.maintenancePresentation(state?.maintenance||{},t).canRetry)$('maintenance-status').textContent=view.maintenanceErrorText(failure,t,state?.maintenance);
+    }
+  });
+  function drawReviews(){
+    $('memory-review-list').replaceChildren(...reviewRows.map(item=>{const display=view.memoryReviewPresentation(item,t),button=element('button');button.type='button';button.className='archive-card';button.setAttribute('aria-pressed',String(item.reviewId===reviewSelection?.reviewId));button.append(element('strong',`${display.module} · ${display.disposition}`),element('small',display.reason),element('small',display.status));button.addEventListener('click',()=>void readReview(item));return button;}));
+    $('memory-reviews-more').disabled=reviewListBusy||reviewNext===null;$('memory-reviews-refresh').disabled=reviewListBusy;
+    $('memory-reviews-status').textContent=reviewRows.length?`${reviewRows.length} / ${reviewTotal} · ${t('整理记录')}`:t('暂无自动整理记录');
+  }
+  function drawReviewDetail(){
+    if(!reviewDetail||!reviewSelection)return;
+    const display=view.memoryReviewPresentation(reviewSelection,t);$('memory-review-detail').hidden=false;$('memory-review-title').textContent=`${display.module} · ${display.status}`;$('memory-review-reason').textContent=display.reason;
+    $('memory-review-current').textContent=reviewDetail.current?JSON.stringify(reviewDetail.current,null,2):t('当前无对应有效条目。');$('memory-review-proposal').textContent=JSON.stringify(reviewDetail.proposal||{},null,2);
+    $('memory-review-sources').replaceChildren(...(reviewDetail.sources||[]).filter(reference=>typeof reference==='string').map(reference=>{const button=element('button',reference);button.type='button';button.className='source-link';button.addEventListener('click',()=>void openReference(reference));return button;}));
+  }
+  async function loadReviews(reset=true){
+    if(reviewListBusy||!state?.initialized)return;const request=++reviewListRequest,offset=reset?0:reviewNext;if(offset===null)return;reviewListBusy=true;drawReviews();$('memory-reviews-status').textContent=t('正在读取自动整理记录…');
+    try{const result=await maid.getChatMemory({action:'list-reviews',offset,limit:30});if(request!==reviewListRequest)return;const rows=(result.items||[]).filter(item=>/^[a-f0-9]{64}$/.test(item.reviewId||''));reviewRows=reset?rows:[...new Map([...reviewRows,...rows].map(item=>[item.reviewId,item])).values()];reviewTotal=Number.isSafeInteger(result.total)?result.total:reviewRows.length;reviewNext=Number.isSafeInteger(result.nextOffset)&&result.nextOffset>offset?result.nextOffset:null;if(reviewSelection){const current=reviewRows.find(item=>item.reviewId===reviewSelection.reviewId);if(current)reviewSelection=current;}drawReviews();drawReviewDetail();}
+    catch{$('memory-reviews-status').textContent=t('暂时无法读取整理记录，原记录已保留。');}
+    finally{reviewListBusy=false;$('memory-reviews-refresh').disabled=false;$('memory-reviews-more').disabled=reviewNext===null;}
+  }
+  async function readReview(item){
+    const request=++reviewReadRequest;reviewSelection=item;reviewDetail=null;$('memory-review-detail').hidden=true;drawReviews();
+    try{const result=await maid.getChatMemory({action:'read-review',reviewId:item.reviewId});if(request!==reviewReadRequest||reviewSelection?.reviewId!==item.reviewId||result.reviewId!==item.reviewId)return;reviewDetail=result;drawReviewDetail();}
+    catch{if(request===reviewReadRequest)$('memory-reviews-status').textContent=t('提案详情暂不可读，原记录已保留。');}
+  }
+  function openReviews(){if(!state?.initialized)return;window.MaidChatManager?.select('memory');$('memory-reviews').hidden=false;void loadReviews(true);$('memory-reviews').scrollIntoView({block:'start'});}
+  $('memory-reviews-open').addEventListener('click',openReviews);$('memory-reviews-close').addEventListener('click',()=>{$('memory-reviews').hidden=true;});$('memory-reviews-refresh').addEventListener('click',()=>void loadReviews(true));$('memory-reviews-more').addEventListener('click',()=>void loadReviews(false));
   $('relocate-project').addEventListener('click',async()=>{try{const selection=await maid.chooseChatDirectory({mode:'relocate'});if(selection.cancelled)return;const result=await maid.relocateChatProject({selectionId:selection.selectionId});render(result?.initialized!==undefined?result:await maid.getChatState());error('relocate-status','已复制并核验，现已切换；原目录已保留。');}catch(value){error('relocate-status',value);}});
   function renderDream(value){
     latestDream=value;
@@ -108,7 +149,7 @@
     finally{if(waits){dreamPending=false;if(latestDream)renderDream(latestDream);}if(failure)error('dream-status',failure);}
   }
   $('dream-now').addEventListener('click',()=>void dream('run'));$('dream-check').addEventListener('click',()=>void dream('check'));$('dream-reconcile').addEventListener('click',()=>void dream('reconcile'));$('dream-configure').addEventListener('click',()=>void dream('configure'));$('dream-cancel').addEventListener('click',()=>void dream('cancel'));
-  maid.onChatState(render);maid.onState(value=>{modelControls?.render(value.settings);if(state)render(state);});
+  maid.onChatState(render);maid.onState(value=>{modelControls?.render(value.settings);if(state)render(state);if(!$('memory-reviews').hidden){drawReviews();drawReviewDetail();}});
   void maid.getState().then(value=>modelControls?.render(value.settings));void maid.getChatState().then(render).catch(value=>error('manager-status',value));
   window.MaidChatWorkspace={render,openReference};
 })();

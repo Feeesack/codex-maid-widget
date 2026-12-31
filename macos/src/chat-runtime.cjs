@@ -9,6 +9,10 @@ const {LIMITS}=require('./chat-policy.cjs');
 const DEFAULT_MODEL='gpt-6.1-sol',DEFAULT_EFFORT='medium';
 const fail=(code,executionState)=>Object.assign(new Error(code),{code,...(executionState?{executionState}:{})});
 const terminal=status=>['completed','interrupted','cancelled','failed'].includes(status);
+function abortSignal(value){
+  try{return typeof Object.getOwnPropertyDescriptor(AbortSignal.prototype,'aborted').get.call(value)==='boolean'&&typeof value.addEventListener==='function'&&typeof value.removeEventListener==='function';}
+  catch{return false;}
+}
 function measure(value){return Buffer.byteLength(typeof value==='string'?value:JSON.stringify(value??null),'utf8');}
 const MEASURE_INFO=Object.freeze({kind:'utf8-byte-bpe-upper-bound',exactTokens:false,description:'UTF-8 bytes upper-bound byte-level BPE text tokens. JSON and application framing are charged separately. Images use encoded bytes plus an image reserve.'});
 const CONTEXT_SCHEMA='codex-maid-context-bound/2',LEGACY_CONTEXT_SCHEMA='codex-maid-context-bound/1';
@@ -35,7 +39,7 @@ class ChatRuntime extends ChatTransport{
   constructor(options={}){
     super({...options,isolateConfiguredTools:true});if(typeof options.dataDir!=='string'||!path.isAbsolute(options.dataDir))throw fail('RUNTIME_DATA_DIR_REQUIRED');
     this.cacheRoot=path.join(options.dataDir,'chat-native-runtime');this.nativeInfo=null;this.modelChoices=[];this.runtimeStarting=null;this.progress='idle';this.contextBounds=new Map();this.threadModels=new Map();this.threadInstructions=new Map();
-    this.quotaScope=randomUUID();this.dreamGuards=new Map();
+    this.quotaScope=randomUUID();this.dreamGuards=new Map();this.generationDispatchGuards=new Map();
     this.recoveries=new Map();this.liveDispatch=new Set();this.pendingContextUsage=new Map();this.acceptedContextUsage=new Map();
     this.on('accountChanged',()=>{this.quotaScope=randomUUID();this.lastQuota=null;});
     this.on('usage',event=>{
@@ -90,6 +94,9 @@ class ChatRuntime extends ChatTransport{
     if(revision!==this.authRevision||this.authChanged)return null;return this._quotaObservation(limits);
   }
   _beforeDispatch(threadId,clientMessageId,kind){
+    const generation=this.generationDispatchGuards?.get(threadId);
+    if(generation?.expired)throw fail('GENERATION_TIMEOUT','not-executed');
+    if(generation?.signal?.aborted)throw fail('CANCELLED','not-executed');
     const permit=this.dreamGuards.get(threadId);
     if(permit){permit.guard();const q=this.lastQuota;if(!q||q.scope!==permit.scope||q.windowId!==permit.windowId||q.weekBlocked||Date.now()-q.observedAt>30000||
       !Number.isFinite(permit.estimatedPoints)||q.remaining<permit.estimatedPoints+2||permit.mode==='automatic'&&q.remaining<30)throw fail('CHAT_DREAM_QUOTA_CHANGED');}
@@ -280,10 +287,20 @@ class ChatRuntime extends ChatTransport{
   }
   async _sendWithBudget(threadId,options={}){
     await this.start();const previous=this.threadModels.get(threadId)||{},selection=this.selection(options.model||previous.model,options.effort||previous.effort),input=prepareInput(options);
-    const quota=await super.request('account/rateLimits/read');
-    this.lastQuota=this._quotaObservation(quota);
-    if(!quota.primary||typeof quota.primary.usedPercent!=='number')throw fail('CHAT_QUOTA_UNVERIFIED');
-    if(quota.primary.usedPercent>=100||quota.secondary?.usedPercent>=100)throw fail('CHAT_QUOTA_EXHAUSTED');
+    if(this.generationDispatchGuards?.get(threadId)?.mandatoryMaintenance){
+      // Required checkpoint work must not depend on another remote quota poll.
+      // The native server still enforces its limits. Honor a fresh observation
+      // already available locally without making this auxiliary endpoint a
+      // second failure condition for each extraction/view/summary request.
+      const observed=this.lastQuota,now=Date.now(),reset=/^300:(\d+)$/.exec(observed?.windowId||'');
+      if(observed?.scope===`${this.quotaScope}:${this.authRevision}`&&now-observed.observedAt>=0&&now-observed.observedAt<=30000&&reset&&Number(reset[1])*1000>now&&
+        (observed.remaining<=0||observed.weekBlocked))throw fail('CHAT_QUOTA_EXHAUSTED');
+    }else{
+      const quota=await super.request('account/rateLimits/read');
+      this.lastQuota=this._quotaObservation(quota);
+      if(!quota.primary||typeof quota.primary.usedPercent!=='number')throw fail('CHAT_QUOTA_UNVERIFIED');
+      if(quota.primary.usedPercent>=100||quota.secondary?.usedPercent>=100)throw fail('CHAT_QUOTA_EXHAUSTED');
+    }
     const bound=this._capacity(threadId,input,selection.model,{additionalContext:options.additionalContext,outputSchema:options.outputSchema});const state=this.contextBounds.get(threadId);state.textUpper+=bound.encoded;
     // A lost acknowledgement remains charged in memory; it is never replayed.
     this.liveDispatch.add(threadId);
@@ -302,7 +319,55 @@ class ChatRuntime extends ChatTransport{
     // Same device/project, new account: memory and owned native IDs are retained.
     return {...this.status(),reconciliationRequired:metadata.turns.some(t=>!terminal(t.status))};
   }
-  async generate({projectRoot,purpose='maintenance',model=DEFAULT_MODEL,effort=DEFAULT_EFFORT,instructions='',input='',outputSchema,maxOutputTokens=LIMITS.node,signal,onEvent,timeoutMs=120000,dreamPermit,requestId=randomUUID()}={}){
+  async reconcileGeneration(locator={}, {signal,maxPages=8}={}){
+    await this.start();
+    if(signal?.aborted)throw fail('CANCELLED');
+    if(!Number.isInteger(maxPages)||maxPages<1||maxPages>8)throw fail('PAGE_LIMIT');
+    const threadId=locator.threadId||await this.recoverGenerationThread(locator.threadKey,{signal,maxPages});
+    if(locator.threadKey&&createHash('sha256').update(threadId).digest('hex')!==locator.threadKey)throw fail('THREAD_SCOPE');
+    const initial=await this.readOwnThread(threadId);
+    if(!['idle','notLoaded'].includes(initial.status)||this.sending.has(threadId))throw fail('TERMINAL_NOT_CONFIRMED');
+    let cursor=null;const turns=[],visited=new Set();
+    for(let index=0;index<maxPages;index++){
+      if(signal?.aborted)throw fail('CANCELLED');
+      const page=await this.readOwnThread(threadId,{kind:'thread/turns/list',cursor});
+      if(page.sourceRecoveryVerified!==true)throw fail('SOURCE_NOT_READY');
+      turns.push(...page.data);
+      if(!page.nextCursor){cursor=null;break;}
+      if(visited.has(page.nextCursor))throw fail('CURSOR_LOOP');visited.add(page.nextCursor);cursor=page.nextCursor;
+      if(index===maxPages-1)throw fail('PAGE_LIMIT');
+    }
+    let candidates=turns.filter(turn=>locator.turnId?turn.id===locator.turnId:locator.turnKey?createHash('sha256').update(threadId+'/'+turn.id).digest('hex')===locator.turnKey:locator.requestId&&turn.items?.some(item=>item.clientId===locator.requestId));
+    // A legacy row may have retained only the dedicated fresh thread's hash.
+    // Its sole turn is usable only when no stronger request identity exists.
+    // A known request that did not match never falls back to another writer.
+    const legacySole=!locator.requestId&&!locator.turnId&&!locator.turnKey&&locator.freshThread===true&&turns.length===1;
+    if(!candidates.length&&legacySole)candidates=turns;
+    const final=await this.readOwnThread(threadId);
+    if(!['idle','notLoaded'].includes(final.status)||this.sending.has(threadId))throw fail('TERMINAL_NOT_CONFIRMED');
+    if(!turns.length&&locator.freshThread===true&&!locator.turnId&&!locator.turnKey){
+      const again=await this.readOwnThread(threadId,{kind:'thread/turns/list',itemsView:'notLoaded'}),after=await this.readOwnThread(threadId);
+      if(again.sourceRecoveryVerified!==true||again.data.length||again.nextCursor||!['idle','notLoaded'].includes(after.status)||this.sending.has(threadId))throw fail('TERMINAL_NOT_CONFIRMED');
+      this.active.delete(threadId);return {status:'not-executed',threadId,requestId:locator.requestId||null};
+    }
+    if(candidates.length!==1||!terminal(candidates[0].status)||candidates[0].fullItems===false)throw fail('TERMINAL_NOT_CONFIRMED');
+    if(legacySole){
+      const again=await this.readOwnThread(threadId,{kind:'thread/turns/list',itemsView:'notLoaded'}),after=await this.readOwnThread(threadId);
+      if(again.sourceRecoveryVerified!==true||again.nextCursor||again.data.length!==1||again.data[0].id!==turns[0].id||again.data[0].status!==turns[0].status||!['idle','notLoaded'].includes(after.status)||this.sending.has(threadId))throw fail('TERMINAL_NOT_CONFIRMED');
+    }
+    const turn=candidates[0],finalText=turn.items.filter(item=>item.role==='assistant'&&item.phase==='final_answer').map(item=>item.content.map(part=>part.text||'').join('')).join('\n');
+    if(turn.status==='completed'&&!finalText)throw fail('GENERATION_RESULT_UNAVAILABLE');
+    this.active.set(threadId,{threadId,id:turn.id,status:turn.status});
+    return {status:turn.status,threadId,turnId:turn.id,requestId:locator.requestId||null,finalText};
+  }
+  async generate(options={}){
+    try{return await this._generate(options);}
+    catch(error){if(!error.executionState&&!error.locator)error.executionState='not-executed';throw error;}
+  }
+  async _generate({projectRoot,purpose='maintenance',model=DEFAULT_MODEL,effort=DEFAULT_EFFORT,instructions='',input='',outputSchema,maxOutputTokens=LIMITS.node,signal,onEvent,timeoutMs=120000,waitForCompletion=false,mandatoryMaintenance=false,dreamPermit,requestId=randomUUID()}={}){
+    if(typeof waitForCompletion!=='boolean'||waitForCompletion&&(purpose!=='maintenance'||!abortSignal(signal)))throw fail('INVALID_GENERATION_WAIT_POLICY');
+    if(typeof mandatoryMaintenance!=='boolean'||mandatoryMaintenance&&(purpose!=='maintenance'||!waitForCompletion||!abortSignal(signal)))throw fail('INVALID_MAINTENANCE_POLICY');
+    if(!waitForCompletion&&(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>900000))throw fail('INVALID_GENERATION_TIMEOUT');
     if(projectRoot!==undefined&&!this.sameRoot(projectRoot))throw fail('THREAD_SCOPE');
     const dreaming=purpose==='dream'||purpose==='dreaming';
     const developerInstructions=`Maintenance task: ${purpose}. Return only the final requested result. Final visible content must stay within ${maxOutputTokens} UTF-8 bytes.\n${instructions}`;
@@ -313,26 +378,37 @@ class ChatRuntime extends ChatTransport{
     if(dreaming)dreamPermit.guard();
     const started=await this.startThread({...selection,allowTools:false,developerInstructions}),threadId=started.threadId;
     onEvent?.({type:'locator',threadId,requestId});if(dreaming)this.dreamGuards.set(threadId,dreamPermit);
+    const dispatchGuard={signal,expired:false,mandatoryMaintenance};this.generationDispatchGuards||=new Map();this.generationDispatchGuards.set(threadId,dispatchGuard);
     let turnId=null,finalText='',usage=null,timer,abort;const fragments=new Map();let settle;
     const completed=new Promise((resolve,reject)=>{settle={resolve,reject};});
     completed.catch(()=>{}); // A disconnect may reject while turn/start is awaiting its acknowledgement.
     const message=e=>{if(e.threadId!==threadId||e.role!=='assistant'||!e.completed||e.phase!=='final_answer')return;fragments.set(e.id,e.content.map(p=>p.text||'').join(''));finalText=[...fragments.values()].join('\n');onEvent?.({type:'final',text:finalText});};
     const used=e=>{if(e.threadId===threadId){usage=e.last;onEvent?.({type:'usage',threadId,turnId:e.turnId,last:e.last,total:e.total});}};
-    const done=e=>{if(e.threadId===threadId&&terminal(e.status)){turnId=e.id;settle.resolve(e.status);}};
+    const done=e=>{if(e.threadId!==threadId)return;if(turnId!==e.id){turnId=e.id;onEvent?.({type:'locator',threadId,requestId,turnId});}if(terminal(e.status))settle.resolve(e.status);};
     const disconnect=()=>settle.reject(fail('UNKNOWN_EXECUTION','unknown'));
     this.on('message',message);this.on('usage',used);this.on('turn',done);this.on('disconnected',disconnect);
     try{
-      timer=setTimeout(()=>{if(turnId)this.interrupt(threadId,turnId).catch(()=>{});settle.reject(fail('GENERATION_TIMEOUT','unknown'));},Math.min(300000,Math.max(1000,timeoutMs)));
+      // Explicit maintenance may wait for its native terminal without a model
+      // watchdog. Its caller must retain a genuine cancellation signal; each
+      // preparation RPC keeps the transport's own finite timeout.
+      if(!waitForCompletion)timer=setTimeout(()=>{dispatchGuard.expired=true;if(turnId)this.interrupt(threadId,turnId).catch(()=>{});settle.reject(fail('GENERATION_TIMEOUT','unknown'));},timeoutMs);
       abort=()=>{if(turnId)this.interrupt(threadId,turnId).catch(()=>{});};signal?.addEventListener('abort',abort,{once:true});
       if(signal?.aborted)throw fail('CANCELLED','not-executed');
       const sent=await this.send(threadId,{...selection,text:typeof input==='string'?input:JSON.stringify(input),clientMessageId:requestId,outputSchema});turnId=sent.id;onEvent?.({type:'locator',threadId,requestId,turnId});if(signal?.aborted)abort();if(terminal(sent.status))settle.resolve(sent.status);
       const status=await completed;
       // Tool/stream event ordering is not a source of final-text invention.
-      if(status==='completed'&&!finalText){const page=await this.readOwnThread(threadId,{kind:'thread/turns/list'});const turn=page.data.find(t=>t.id===turnId);finalText=turn?.items.filter(i=>i.role==='assistant'&&i.phase==='final_answer').map(i=>i.content.map(p=>p.text||'').join('')).join('\n')||'';}
-      if(status==='completed'&&measure(finalText)>maxOutputTokens)throw fail('CHAT_GENERATION_OUTPUT_BUDGET');
+      if(status==='completed'&&!finalText){
+        for(let attempt=0;attempt<3&&!finalText;attempt++){
+          const page=await this.readOwnThread(threadId,{kind:'thread/turns/list'}),turn=page.data.find(t=>t.id===turnId);
+          finalText=turn?.items.filter(i=>i.role==='assistant'&&i.phase==='final_answer').map(i=>i.content.map(p=>p.text||'').join('')).join('\n')||finalText;
+          if(!finalText&&attempt<2)await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        if(!finalText)throw fail('GENERATION_RESULT_UNAVAILABLE','unknown');
+      }
+      if(status==='completed'&&measure(finalText)>maxOutputTokens)throw fail('CHAT_GENERATION_OUTPUT_BUDGET','terminal');
       return {status,finalText,usage,requestId,threadId,turnId,measurement:MEASURE_INFO};
-    }catch(error){error.locator={threadId,turnId,requestId};throw error;
-    }finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);this.dreamGuards.delete(threadId);this.off('message',message);this.off('usage',used);this.off('turn',done);this.off('disconnected',disconnect);}
+    }catch(error){error.locator={threadId,turnId,requestId};if(!error.executionState)error.executionState=turnId?'unknown':'not-executed';throw error;
+    }finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);this.dreamGuards.delete(threadId);this.generationDispatchGuards.delete(threadId);this.off('message',message);this.off('usage',used);this.off('turn',done);this.off('disconnected',disconnect);}
   }
 }
 module.exports={ChatRuntime,measure,MEASURE_INFO,DEFAULT_MODEL,DEFAULT_EFFORT,resolveRuntimeExecutable};

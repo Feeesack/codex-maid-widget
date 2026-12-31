@@ -13,7 +13,7 @@ function selectSettingsCategory(category, focus = false) {
   const changed = category !== activeSettingsCategory;
   const navigation = $('settings-tabs');
   const wasPinned = changed && navigation?.getBoundingClientRect?.().top <= 10;
-  if (changed && activeSettingsCategory === 'appearance') void cancelRangePreviews();
+  if (changed && ['appearance', 'display'].includes(activeSettingsCategory)) void cancelRangePreviews();
   activeSettingsCategory = category;
   for (const id of settingsCategories) {
     const tab = $('settings-tab-' + id), panel = $('settings-panel-' + id), selected = id === category;
@@ -208,18 +208,30 @@ function createRangePreview(ids, defaults, feedbackId, api, toggleId) {
     preview: patch => window.maid[api](patch),
     enabled() { return !toggleId || (this.pending?.id === toggleId ? this.pending.value : current?.settings[toggleId] === true); },
     saved(id) { return current?.settings[id] ?? defaults[id]; },
-    label(id,value) { $(id+'-value').textContent = (toggleId ? value : Math.round(value*100))+'%'; },
+    label(id,value) {
+      const label = (toggleId ? value : Math.round(value*100))+'%';
+      $(id+'-value').textContent = label;
+      if (id === 'bubbleScale') $(id).setAttribute('aria-valuetext', label);
+    },
     render() {
       const enabled = this.enabled();
       if (toggleId) { $(toggleId).checked = enabled; $(toggleId).disabled = rangeSaving; $('corner-peek-controls').hidden = !enabled; }
       for (const id of ids) {
         const value = this.drafts.get(id) ?? (this.pending?.id === id ? this.pending.value : this.saved(id));
-        $(id).value = value; this.label(id,value); $(id).disabled = rangeSaving || !enabled;
+        $(id).value = value; this.label(id,value);
+        // Disabling a focused range on every change would drop keyboard
+        // focus after the first arrow. Other controls stay locked.
+        const focused = this.pending?.id === id && document.activeElement === $(id);
+        $(id).disabled = !enabled || (rangeSaving && !focused);
       }
       const feedback = $(feedbackId); feedback.textContent = t(this.message); feedback.hidden = !this.message; feedback.classList.toggle('has-error',this.error);
     },
     async save(id,next) {
-      if (rangeSaving || !current) return;
+      if (!current) return;
+      if (rangeSaving) {
+        if (this.pending?.id === id && !$(id).disabled) this.pending.queued = next;
+        return;
+      }
       rangeSaving = true; this.pending = {id,value:next};
       const pending = stopRangePreviews(); this.message = '正在保存…'; this.error = false; renderRangePreviews();
       try {
@@ -232,9 +244,11 @@ function createRangePreview(ids, defaults, feedbackId, api, toggleId) {
         await Promise.allSettled(rangeControllers.map(item => item.preview(null)));
         this.message = '未能保存，请重新调整后重试。'; this.error = true;
       } finally {
+        const queued = this.pending.queued;
         rangeSaving = false; this.pending = null;
         for (const item of rangeControllers) item.drafts.clear();
-        renderRangePreviews();
+        if (!this.error && queued !== undefined && queued !== next) await this.save(id, queued);
+        else renderRangePreviews();
       }
     },
     setup() {
@@ -243,6 +257,7 @@ function createRangePreview(ids, defaults, feedbackId, api, toggleId) {
         $(id).addEventListener('input',() => {
           if($(id).disabled)return;
           this.canceled = false; this.drafts.set(id,Number($(id).value));this.label(id,Number($(id).value));
+          if (rangeSaving) return;
           rangeQueued = {owner:this,epoch:++rangeEpoch,patch:Object.fromEntries(ids.map(key=>[key,this.drafts.get(key)??this.saved(key)]))};
           scheduleRangePreview();
         });
@@ -257,14 +272,15 @@ function createRangePreview(ids, defaults, feedbackId, api, toggleId) {
 }
 const cornerRange = createRangePreview(peekPercentages,{peekBottomPercent:50,peekSidePercent:100},'corner-peek-feedback','previewCornerPeek','peekAtCorners');
 const appearanceRange = createRangePreview(['scale','opacity'],{scale:1,opacity:1},'appearance-feedback','previewAppearance');
+createRangePreview(['bubbleScale'], {bubbleScale:1}, 'bubble-scale-feedback', 'previewAppearance');
 function renderCornerPeek() { renderRangePreviews(); }
 function setupCornerPeek() {
   for(const controller of rangeControllers)controller.setup();
   window.addEventListener('blur',cancelRangePreviews);window.addEventListener('pagehide',cancelRangePreviews);
 }
 
-const bubblePageIds = ['quota','conversation','accounts','today','week','lastTurn','phrase','resetForecast'];
-const bubblePageNames = {quota:'额度',conversation:'对话状态',accounts:'账号管理',today:'今日用量',week:'本周用量',lastTurn:'最近一轮',phrase:'女仆台词',resetForecast:'重置预测'};
+const bubblePageIds = ['quota','conversation','accounts','today','week','lastTurn','phrase','resetForecast','ipPurity'];
+const bubblePageNames = {quota:'额度',conversation:'对话状态',accounts:'账号管理',today:'今日用量',week:'本周用量',lastTurn:'最近一轮',phrase:'女仆台词',resetForecast:'重置预测',ipPurity:'IP 纯度'};
 let bubblePagePending = null, bubblePageSaving = false, bubblePageMessage = '', bubblePageError = false, draggingBubblePage = null, bubblePageSortable;
 function bubblePageConfig(settings = current?.settings || {}) {
   const order = [...new Set([...(Array.isArray(settings.bubblePageOrder)?settings.bubblePageOrder:[]),...bubblePageIds])].filter(id=>bubblePageIds.includes(id));
@@ -583,7 +599,8 @@ function render(value) {
       : topmost?.reason === 'topmost-unavailable' ? '暂时无法确认置顶状态，可重新显示挂件重试。'
         : topmost?.verified ? (topmost.desired ? '已启用置顶。' : '已关闭置顶。') : '独立显示时按此开关控制置顶。');
   $('stayInCodexWindow').disabled = windowMode?.supported === false && !value.settings.stayInCodexWindow;
-  $('window-mode-note').textContent = t(!value.settings.stayInCodexWindow ? '默认关闭；开启后人物固定在窗口内部，随窗口移动、收起和展开。'
+  $('window-mode-note').textContent = t(value.linuxStandalone ? 'Linux 版独立显示，可拖动到桌面任意位置。'
+    : !value.settings.stayInCodexWindow ? '默认关闭；开启后人物固定在窗口内部，随窗口移动、收起和展开。'
     : ({ contained: '已限制在 Codex 窗口内；关闭后恢复独立位置和置顶设置。', 'host-too-small': 'Codex 窗口空间不足，已暂时隐藏；可放大窗口或调小挂件。',
       'manual-hidden': '已手动隐藏；可从托盘或快捷键恢复。', 'other-foreground': '切换到了其他应用，挂件暂时隐藏。', 'host-hidden': 'Codex 窗口已最小化或隐藏，挂件随之隐藏。' })[windowMode?.reason]
       || '正在等待可见的 Codex 窗口；窗口内模式不使用全局置顶。');
@@ -600,7 +617,9 @@ function render(value) {
   $('error').textContent=t(value.snapshot.error||''); $('error').hidden=!value.snapshot.error;
   $('data-detail').textContent=value.snapshot.account?.planType ? t('当前套餐：{plan} · 额度来自 Codex app-server', {plan:t(value.snapshot.account.planType)}) : t('额度来自本机 Codex app-server；不需要填写密钥。');
   $('demo-note').textContent=value.demo?t('· 当前为演示模式'):'';
-  $('autostart-note').textContent=t(value.followError || (value.followSupported === false ? 'Windows 可携版支持自动跟随，演示或源码模式不修改系统启动项。' : '打开客户端时启动，退出客户端后自动退出；启动助手在后台等待下次打开。'));
+  $('followCodex').disabled = value.linuxStandalone === true;
+  $('autostart-note').textContent=t(value.linuxStandalone ? 'Linux 版请从应用菜单启动，暂不支持自动跟随。'
+    : value.followError || (value.followSupported === false ? 'Windows 可携版支持自动跟随，演示或源码模式不修改系统启动项。' : '打开客户端时启动，退出客户端后自动退出；启动助手在后台等待下次打开。'));
 }
 if ($('language')) $('language').addEventListener('change', async () => {
   if (!current || languageSaving) return;

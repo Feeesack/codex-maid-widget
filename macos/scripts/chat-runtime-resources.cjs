@@ -37,9 +37,18 @@ function copyPackage(source,target){
 }
 function validateNativeTargets(dependencies,platform,arch){
   const onnx=dependencies.find(entry=>entry.manifest.name==='onnxruntime-node');if(!onnx)return;
+  // ONNX 1.30 moved its binding from napi-v3 to napi-v6. Resolve the
+  // installed package's declared layout rather than pinning an ABI directory
+  // or accepting an unrelated leftover binary from a previous installation.
+  const versions=onnx.manifest.binary?.napi_versions;
+  if(!Array.isArray(versions)||!versions.length||versions.some(version=>!Number.isSafeInteger(version)||version<1))throw new Error('ONNX package does not declare valid N-API binding versions');
   const architectures=arch==='universal'?['arm64','x64']:[arch];
   for(const target of architectures){
-    if(!fs.existsSync(path.join(onnx.source,'bin','napi-v3',platform,target,'onnxruntime_binding.node')))throw new Error('Missing target ONNX CPU runtime: '+platform+'/'+target);
+    const available=versions.some(version=>{
+      const binding=path.join(onnx.source,'bin','napi-v'+version,platform,target,'onnxruntime_binding.node');
+      return fs.existsSync(binding)&&fs.lstatSync(binding).isFile();
+    });
+    if(!available)throw new Error('Missing target ONNX CPU runtime: '+platform+'/'+target);
     if(!dependencies.some(entry=>entry.manifest.name==='@img/sharp-'+platform+'-'+target))throw new Error('Missing target Sharp runtime; install production dependencies for '+platform+'/'+target);
   }
 }

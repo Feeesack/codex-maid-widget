@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ] && [ -x /sbin/apparmor_parser ] &&
+   [ -f /etc/apparmor.d/codex-maid-widget ] &&
+   [ -r /sys/kernel/security/apparmor/profiles ] &&
+   grep -q '^codex-maid-widget (' /sys/kernel/security/apparmor/profiles; then
+  /sbin/apparmor_parser -R /etc/apparmor.d/codex-maid-widget
+fi

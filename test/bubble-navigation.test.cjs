@@ -5,13 +5,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const ids = ['quota', 'conversation', 'accounts', 'today', 'week', 'lastTurn', 'phrase', 'resetForecast'];
+const ids = ['quota', 'conversation', 'accounts', 'today', 'week', 'lastTurn', 'phrase', 'resetForecast', 'ipPurity'];
 function harness(folder, settings = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', folder, 'src/widget.js'), 'utf8');
   const translations = {module:{exports:{}}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', folder, 'src/i18n.js'), 'utf8'), translations);
   const start = source.indexOf('function visibleBubblePages('), end = source.indexOf('function renderConversation(', start);
-  const bindingStart = source.indexOf("for (const [id, direction] of [['previous-page'"), bindingEnd = source.indexOf('let talkPointer', bindingStart);
+  const bindingStart = source.indexOf('let keyboardPageButton ='), bindingEnd = source.indexOf('let talkPointer', bindingStart);
   const dragStart = source.indexOf("for (const target of [$('character'), $('bubble')])"), dragEnd = source.indexOf('let toolbarHideTimer', dragStart);
   assert.ok(start >= 0 && end > start && bindingStart >= 0 && bindingEnd > bindingStart && dragStart >= 0 && dragEnd > dragStart);
   const nodes = new Map(), writes = [], reads = [], drags = [];
@@ -47,7 +47,37 @@ function harness(folder, settings = {}) {
 
 for (const folder of ['', 'macos']) {
   const platform = folder || 'Windows';
-  test(`${platform}: the appended forecast page participates in both directions without changing the startup page`, () => {
+  test(platform + ': keyboard focus holds the bubble until a pointer activates the same page button', () => {
+    const source = fs.readFileSync(path.join(__dirname, '..', folder, 'src/widget.js'), 'utf8');
+    const nodes = new Map(), windowEvents = {}, timers = new Map();
+    for (const id of ['previous-page', 'next-page', 'bubble']) {
+      nodes.set(id, {id, inert:false, listeners:{}, matches:() => true, closest:() => null,
+        addEventListener(type, handler) {this.listeners[type] = handler;}});
+    }
+    const button = nodes.get('next-page'), bubble = nodes.get('bubble');
+    let timer = 0;
+    const context = { $:id=>nodes.get(id), current:{settings:{autoHideSeconds:3}}, miniChat:null,
+      document:{activeElement:button, hasFocus:()=>true}, window:{addEventListener(type, handler){windowEvents[type] = handler;}},
+      setTimeout(handler, delay) { assert.equal(delay, 3000); timers.set(++timer, handler); return timer; },
+      clearTimeout(id) { timers.delete(id); }, setBubbleVisible(visible) { bubble.inert = !visible; } };
+    const between = (a,b) => source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a)));
+    vm.runInNewContext('let hideTimer; function navigateBubblePage() { reveal(); }\n' +
+      between('function reveal()', 'function setBubbleVisible(') +
+      between('let keyboardPageButton =', 'let talkPointer'), context);
+    const fire = () => {
+      assert.equal(timers.size, 1);
+      const [fn] = timers.values(); timers.clear(); fn();
+    };
+    button.listeners.focus(); button.listeners.click({detail:0,stopPropagation(){}});
+    fire(); assert.equal(bubble.inert, false);
+    button.listeners.pointerdown(); button.listeners.click({detail:1,stopPropagation(){}});
+    fire(); assert.equal(bubble.inert, true, 'pointer wins even with a sticky focus-visible flag');
+    button.listeners.click({detail:0,stopPropagation(){}}); fire();
+    assert.equal(bubble.inert, false);
+    windowEvents.blur(); fire(); assert.equal(bubble.inert, true);
+  });
+
+  test(`${platform}: the appended information pages participate in both directions without changing the startup page`, () => {
     const h=harness(folder);h.setMode('quota',false);
     for(const page of [...ids.slice(1),'quota']){h.click('next-page');assert.equal(h.mode(),page);}
     for(const page of [...ids.slice(1).reverse(),'quota']){h.click('previous-page');assert.equal(h.mode(),page);}
@@ -56,7 +86,7 @@ for (const folder of ['', 'macos']) {
     assert.equal(h.nodes.get('resetForecast-view').hidden,true);
   });
   test(`${platform}: previous and next follow visible order, wrap and never rewrite the independent startup default`, () => {
-    const h = harness(folder, { bubblePageOrder: ['week', 'phrase', 'quota', 'conversation', 'accounts', 'today', 'lastTurn'], bubbleHiddenPages: ['accounts', 'today', 'lastTurn', 'resetForecast'] });
+    const h = harness(folder, { bubblePageOrder: ['week', 'phrase', 'quota', 'conversation', 'accounts', 'today', 'lastTurn'], bubbleHiddenPages: ['accounts', 'today', 'lastTurn', 'resetForecast', 'ipPurity'] });
     h.setMode('week', false);
     assert.deepEqual(h.reads, []);
     for (const page of ['phrase', 'quota', 'conversation', 'week']) { h.click('next-page'); assert.equal(h.mode(), page); }

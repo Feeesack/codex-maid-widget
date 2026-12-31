@@ -2,18 +2,23 @@
 
 [English README](../README.md) · [简体中文 README](../README.zh-CN.md)
 
-## Current installers
-
-Both platforms use candidate version **v0.5.14**. These are planned download locations and become available after publication. The last published installers remain [v0.3.51](https://github.com/Feeesack/codex-maid-widget/releases/tag/v0.3.51).
+## Version 0.5.40
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 | [Windows setup.exe, pending release](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.14/Codex-Maid-Widget-0.5.14-windows-x64-setup.exe) |
-| macOS 13+, Apple Silicon and Intel | [Mac universal.pkg, pending release](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.14/Codex-Maid-Widget-0.5.14-macOS-universal.pkg) |
+| Windows x64 | [Windows setup.exe](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/Codex-Maid-Widget-0.5.40-windows-x64-setup.exe) |
+| macOS 13+, Apple Silicon and Intel | [Mac universal.pkg](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/Codex-Maid-Widget-0.5.40-macOS-universal.pkg) |
+| Ubuntu 24.04 LTS amd64, X11 preview | [Debian package](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/codex-maid-widget_0.5.40-rc1_amd64.deb) |
 
-The planned [Release page](https://github.com/Feeesack/codex-maid-widget/releases/tag/v0.5.14) will provide SHA-256 checksums. Installers include Electron, the local semantic-search resources and the optional Codex-plugin connector; you do not need Node.js, npm, a source checkout, or a separate API key.
+Download [SHA256SUMS](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/SHA256SUMS) and check the line for your file before installing. See the [release page](https://github.com/Feeesack/codex-maid-widget/releases/tag/v0.5.40) and [release notes](releases/0.5.40.md#english) for platform-specific checks and limitations.
 
-Real quota requires the official Codex desktop app to be installed and signed in. Optional companion chat requires a ChatGPT login accepted by the installed Codex client and a verified available model. The widget does not sign you in or include account credentials. Chat and model-based memory maintenance consume that account's quota; quota display alone makes no model requests.
+All three packages include Electron and the local semantic-search resources. The widget needs no separate Node.js, npm, source checkout or API key. Windows and macOS also include the optional Codex plugin connector.
+
+Live quota requires a signed-in Codex installation. Use the desktop app on Windows and macOS or the Codex CLI on Ubuntu. Companion chat requires an account and model available through Codex. Chat and model-based memory maintenance consume that account's quota. Displaying quota alone makes no model requests.
+
+## Ubuntu 24.04 LTS amd64
+
+Follow the [Ubuntu preview guide](UBUNTU.md#installation) for checksum verification, installation, CLI discovery and removal. The standalone widget uses X11 and requests XWayland when available. Select conversations manually. Desktop follow, window attachment and native Wayland positioning are unavailable.
 
 ## Windows
 
@@ -35,7 +40,7 @@ Before removing a connected Mac app, run **Codex-Maid-Widget-断开 Codex.comman
 
 ## Startup and settings
 
-Open the installed widget once to register its current-user helper. The default **跟随 Codex 桌面端** setting enables a helper at login; it waits for Codex and opens the widget when Codex starts. Fully quitting Codex closes the widget. Closing only the Codex window while the client remains in the background does not end its session.
+On Windows and macOS, open the installed widget once to register its current-user helper. The default **跟随 Codex 桌面端** setting enables a helper at login; it waits for Codex and opens the widget when Codex starts. Fully quitting Codex closes the widget. Closing only the Codex window while the client remains in the background does not end its session.
 
 Use the gear, right-click, or tray/menu bar for settings. Turn off the follow setting to remove its login registration. If system policy blocks startup, the settings page shows the issue; review Windows Startup Apps or macOS Login Items & Extensions.
 
@@ -43,13 +48,15 @@ The separate window display option is off by default. On Windows, **Stay inside 
 
 **Peek from a bottom corner** (**底角吸附时只露头部**) is also off by default. It tucks the character behind the side and bottom edges when it snaps to either bottom corner. Drag inward to reveal the whole character; release near a bottom corner to settle back. Bubble auto-collapse supports 3, 5, 10, 30 and 60 seconds, or always visible. The default is 5 seconds, and upgrades retain any saved timeout.
 
+Resize the bubble independently of the character from 80% to 140%. The split account ring shows the five-hour and weekly quota windows.
+
 ## Companion chat
 
 Companion chat and the optional control plugin are separate features. To chat, enable its bubble page in Settings and create or resume a dedicated project from the chat-management window. Choose a location you want to keep: it stores checkpoint archives, original attached images, memory revisions, retrieval indexes and native chat usage records. Enter adds a line, Ctrl+Enter on Windows or Cmd+Enter on Mac sends, and Escape collapses the writing card.
 
 Messages, images and selected project memory are sent through Codex to the model service. Checkpoint and dream maintenance can also make model requests. Review automatic/manual dream mode in the maintenance page after creating a project; automatic mode can run when the documented idle, quota and maintenance conditions are met. Its budget is an estimate rather than an absolute charge limit. Do not place data in the project that you do not want included in model context.
 
-## Optional Codex tools
+## Optional Codex tools on Windows and macOS
 
 Run the installed connector only when you want the plugin. It uses the official Codex CLI to register and install a local plugin source in your widget data directory. Restart Codex and begin a new chat after connecting. Keep the widget running for tool calls.
 

@@ -12,6 +12,7 @@ const { createConversation, saveRecoveryMetadata, readRecoveryMetadata } = requi
 const { MemoryStore } = require('./chat-memory.cjs');
 const { createDefaultPersona, PersonaRuntime, PERSONA_ANSWER_SCHEMA, decodePersonaAnswer, applyAnswerSignals } = require('./chat-persona.cjs');
 const { inlineImage } = require('./chat-transport.cjs');
+const { nativeId, PendingEvents } = require('./chat-live.cjs');
 const { SessionBudget, TERMINAL, LIMITS } = require('./chat-policy.cjs');
 const { ChatJournal } = require('./chat-journal.cjs');
 const { ChatUsage } = require('./chat-usage.cjs');
@@ -220,6 +221,14 @@ class ChatService extends EventEmitter {
   }
 
   getMemory(input = {}) {
+    if (['list-reviews', 'read-review', 'dismiss-review'].includes(input?.action)) {
+      inputObject(input, ['action', 'reviewId', 'offset', 'limit']);
+      if (!this.project || !this.memory) throw fail('CHAT_MEMORY_UNAVAILABLE');
+      const reviews = new (require('./chat-memory-reviews.cjs').ChatMemoryReviews)({ projectRoot: this.project.root, memory: this.memory, fs: this.io });
+      if (input.action === 'list-reviews') return reviews.list({ offset: input.offset, limit: input.limit });
+      if (input.action === 'read-review') return reviews.read({ reviewId: input.reviewId });
+      const result = reviews.dismiss({ reviewId: input.reviewId }); this._changed(); return result;
+    }
     inputObject(input, ['module', 'offset', 'limit']);
     if (!this.memory || !MODULES.includes(input.module)) throw fail('CHAT_MEMORY_UNAVAILABLE', '请先建立或恢复聊天项目。');
     const offset = input.offset ?? 0, limit = input.limit ?? 30;
@@ -353,14 +362,24 @@ class ChatService extends EventEmitter {
     const factory = this.options.transportFactory || (options => new (require('./chat-runtime.cjs').ChatRuntime)(options));
     const dreamJobs = new (require('./chat-dream.cjs').DreamManager)({ projectRoot: this.project.root, fs: this.io, countTokens: value => this._measure(value) }).state().jobs;
     const dreamThreads = dreamJobs.filter(job => job.locator?.threadId).map(job => ({ threadId: job.locator.threadId, projectRoot: this.project.root }));
+    const maintenanceThreads = require('./chat-generation.cjs').readGenerationOwnedThreads(this.project.root, { fs: this.io });
     this.transport = factory({ projectRoot: this.project.root, dataDir: this.dataDir, desktopProject: true,
-      ownedThreads: [...(this.threadId ? [{ threadId: this.threadId, projectRoot: this.project.root }] : []), ...dreamThreads],
+      ownedThreads: [...(this.threadId ? [{ threadId: this.threadId, projectRoot: this.project.root }] : []), ...dreamThreads, ...maintenanceThreads],
+      knownTurns: this.threadId ? [...new Set([...this.loadedVersions.keys(), ...[...this.clientOperations.values()].map(op => op.turnId)])]
+        .filter(nativeId).map(turnId => ({ threadId: this.threadId, turnId })) : [],
       activeTurns: this.threadId && this.activeTurnId ? [{ threadId: this.threadId, turnId: this.activeTurnId, status: this.activeTurnStatus }] : [],
       beforeDispatch: ({ clientMessageId, threadId, kind }) => {
         if (this.closing || this.closed) throw fail('CHAT_CLOSING');
         // Auxiliary maintenance threads have their own generation ledger and
         // never borrow the foreground request snapshot.
-        if (threadId !== this.threadId) return;
+        if (threadId !== this.threadId) {
+          if (this.pendingDispatch?.clientId === clientMessageId && clientMessageId) throw fail('CHAT_CONTEXT_CHANGED');
+          return;
+        }
+        const owner = this.pendingLive?.owner;
+        if (owner && (owner.threadId !== threadId || owner.transport !== this.transport ||
+            owner.child !== this.transport.child || owner.revision !== this.transport.authRevision))
+          throw fail('CHAT_CONTEXT_CHANGED', '聊天连接已更新，请核对后再发送。');
         const expected = this.dispatchWatermarks?.get(clientMessageId);
         if (expected === undefined || this.memory.getState().operationWatermark !== expected) throw fail('CHAT_CONTEXT_CHANGED', '刚保存的新要求需要重新同步，输入已保留，请再次发送。');
         if (this.storageError) throw fail('CHAT_RECOVERY_WRITE_FAILED', '恢复信息尚未写入，输入已保留。');
@@ -372,28 +391,27 @@ class ChatService extends EventEmitter {
         return this.history.tools(this.toolBudget)(event);
       } });
     const transport = this.transport;
-    transport.on('message', event => {
-      if (this.closed || transport !== this.transport || event.threadId !== this.threadId || !['user', 'assistant'].includes(event.role) || !Array.isArray(event.content)) return;
-      this._acceptMessage(event);
-      // Runtime charging happens before this listener. A final item may arrive
-      // after the turn terminal notification, so persist its newer bound too.
-      if (event.completed && event.role === 'assistant') this._persistRecovery();
-      this._changed();
+    for (const kind of ['message', 'messageDelta', 'turn']) transport.on(kind, event => {
+      if (this.closed || this.closing || transport !== this.transport || event?.threadId !== this.threadId) return;
+      if (this.pendingLive) {
+        this.pendingLive.add(kind, event);
+        return;
+      }
+      this._liveEvent(kind, event);
     });
-    transport.on('messageDelta', event => {
-      if (this.closed || transport !== this.transport || event.threadId !== this.threadId || typeof event.delta !== 'string') return;
-      let message = this.messageBuffer.find(value => value.id === event.itemId && value.role === 'assistant');
-      if (!message) { message = { id: event.itemId, turnId: event.turnId, role: 'assistant', text: '', phase: null, status: 'streaming' }; this.messageBuffer.push(message); this.streamGap = true; }
-      const raw = (this.rawAnswers.get(event.itemId) || '') + event.delta; this.rawAnswers.set(event.itemId, raw);
-      message.text = decodePersonaAnswer(raw, { partial: true }).answer; message.content = [{ text: message.text }];
-      if (message.text) this.displayedItems.add(message.id); this._changed();
+    transport.on('authRevision', () => {
+      if (transport !== this.transport) return;
+      this.live = null;
+      this.options.getTaskProgress?.()?.clear();
     });
-    transport.on('turn', event => {
-      if (this.closed || transport !== this.transport || event.threadId !== this.threadId) return;
-      this._usageTurn(event);
-      this.activeTurnId = event.id; this.activeTurnStatus = event.status;
-      this.generating = event.status === 'inProgress'; this.unknownExecution = event.status === 'unknown';
-      if (TERMINAL.has(event.status)) this._terminal(event);
+    transport.on('turnConflict', event => {
+      if (transport !== this.transport || event.threadId !== this.threadId || this.closed) return;
+      this.options.getTaskProgress?.()?.clear();
+      if (!event.unresolved) return;
+      this.live = null;
+      this.activeTurnStatus = 'unknown';
+      this.generating = false;
+      this.unknownExecution = true;
       this._persistRecovery(); this._changed();
     });
     transport.on('usage', event => {
@@ -414,12 +432,14 @@ class ChatService extends EventEmitter {
     });
     transport.on('disconnected', () => {
       if (transport !== this.transport || this.closed) return;
+      this.live = null;
       const usageId=this.usageLedger?.forTurn(this.threadId,this.activeTurnId)||this.pendingUsageByThread.get(this.threadId);if(usageId&&this.generating)this.usageLedger.settle(usageId,{status:'unknown'});
       if (this.generating) this.unknownExecution = true;
       this.generating = false; this.connection = { state: 'error', reason: 'DISCONNECTED' }; this._persistRecovery(); this._changed();
     });
     transport.on('accountChanged', () => {
       if (transport !== this.transport || this.closed) return;
+      this.live = null;
       const usageId=this.usageLedger?.forTurn(this.threadId,this.activeTurnId)||this.pendingUsageByThread.get(this.threadId);if(usageId&&this.generating)this.usageLedger.settle(usageId,{status:'unknown'});
       // All logins retain the same project. Only an inflight request becomes unknown.
       this.workflow?.cancelDream?.(); if (this.generating) this.unknownExecution = true;
@@ -441,16 +461,76 @@ class ChatService extends EventEmitter {
     this.usage = { used, window, model, at: Date.now() }; this.estimatedUsed = used;
     this.budget?.observe({ threadId: this.threadId, ...this.usage, scope: 'current-context' }); this._persistRecovery();
   }
+  // History hydration calls _acceptMessage directly. A native notification
+  // must belong to this particular acknowledged foreground dispatch.
+  _liveEvent(kind, event, staged = false) {
+    const live = this.live;
+    const turnId = kind === 'turn' ? event.id : event.turnId;
+    if (!this.simulation && (!live || live.transport !== this.transport || live.child !== this.transport.child ||
+        live.revision !== this.transport.authRevision || this.transport.authChanged || this.unknownExecution ||
+        live.threadId !== this.threadId || event.threadId !== live.threadId || turnId !== live.id ||
+        this.activeTurnId !== live.id || this.activeTurnStatus !== 'inProgress')) {
+      // A late final can increase the runtime's conservative capacity bound.
+      // Persist metadata only. Never reopen the stream or import late text.
+      if (kind === 'message' && event.completed && event.role === 'assistant' &&
+          turnId === this.activeTurnId && TERMINAL.has(this.activeTurnStatus)) this._persistRecovery();
+      return;
+    }
+    if (kind === 'turn') {
+      if (!TERMINAL.has(event.status)) return;
+      this.live = null;
+      this._usageTurn(event);
+      this.activeTurnStatus = event.status;
+      this.generating = false;
+      this._terminal(event);
+      this._persistRecovery();
+    } else {
+      const delta = kind === 'messageDelta', id = delta ? event.itemId : event.id;
+      const role = delta ? 'assistant' : event.role;
+      if (!nativeId(id) || !['user', 'assistant'].includes(role)) return;
+      const prior = this.messageBuffer.find(value => value.id === id);
+      const client = event.clientId && this.clientOperations.get(event.clientId);
+      // Untagged user echoes are not a second source of user input. The
+      // local draft is already in the buffer, including original images.
+      if (!this.simulation && role === 'user' && !client) return;
+      if (!this.simulation && ((prior && (prior.turnId !== turnId || prior.role !== role ||
+          prior.status === 'item-completed' || TERMINAL.has(prior.status))) ||
+          (event.clientId && (role !== 'user' || client?.turnId !== turnId)) ||
+          (role === 'assistant' && this.clientOperations.has(id)))) return;
+      if (delta) {
+        if (typeof event.delta !== 'string' || !event.delta.length) return;
+        if (staged) live.writing = true;
+        else this.options.getTaskProgress?.()?.writing(event.threadId, turnId);
+        let message = prior;
+        if (!message) {
+          message = { id, turnId, role, text: '', phase: null, status: 'streaming' };
+          this.messageBuffer.push(message); this.streamGap = true;
+        }
+        const raw = (this.rawAnswers.get(id) || '') + event.delta;
+        this.rawAnswers.set(id, raw);
+        message.text = decodePersonaAnswer(raw, { partial: true }).answer;
+        message.content = [{ text: message.text }];
+        if (message.text) this.displayedItems.add(id);
+      } else {
+        if (!Array.isArray(event.content) || (prior && !event.completed && prior.status === 'streaming')) return;
+        const local = role === 'user' && this.messageBuffer.find(value => value.clientId === event.clientId);
+        if (local && local.id !== local.clientId && local.id !== id) return;
+        this._acceptMessage(local ? { ...event, content: local.content } : event);
+        if (!staged && event.completed && role === 'assistant') this._persistRecovery();
+      }
+    }
+    if (!staged) this._changed();
+  }
   _acceptMessage(event) {
     const rawText = event.content.filter(part => typeof part.text === 'string').map(part => part.text).join('');
     if (event.role === 'assistant') this.rawAnswers.set(event.id, rawText);
     const text = event.role === 'assistant' ? decodePersonaAnswer(rawText, { partial: true }).answer : rawText;
-    let message = this.messageBuffer.find(value => value.id === event.id || event.clientId && value.clientId === event.clientId);
+    let message = this.messageBuffer.find(value => value.role === event.role && value.turnId === event.turnId &&
+      (value.id === event.id || (event.clientId && value.clientId === event.clientId)));
     if (!message) { message = { id: event.id, role: event.role }; this.messageBuffer.push(message); }
     Object.assign(message, { id: event.id, clientId: event.clientId || message.clientId, turnId: event.turnId || message.turnId,
       text, content: event.role === 'assistant' ? [{ text }] : event.content, phase: event.phase ?? null, status: event.completed ? 'item-completed' : 'streaming' });
     if (event.role === 'assistant' && text) this.displayedItems.add(message.id);
-    if (event.role === 'user' && event.clientId && this.clientOperations.has(event.clientId)) this.clientOperations.get(event.clientId).turnId = event.turnId;
     if (event.completed) this.budget?.addMessage({ threadId: this.threadId, id: event.id, text });
     return message;
   }
@@ -534,7 +614,15 @@ class ChatService extends EventEmitter {
         catch (error) { if (!['CHAT_CONTEXT_RECOVERY_REQUIRED', 'CHAT_CONTEXT_METADATA_INVALID', 'CHAT_CONTEXT_RECOVERY_INVALID'].includes(error.code)) throw error; this.contextNeedsCheckpoint = true; }
         await this._hydrateThread();
       }
-      this.connection = { state: 'ready' }; if (!this.simulation) this._startHistoryBootstrap(this.history); this._changed(); return transport;
+      this.connection = { state: 'ready' }; if (!this.simulation) {
+        this._startHistoryBootstrap(this.history);
+        if (this.workflow?.claimAutomaticRecovery?.()) {
+          this.queuePaused = false;
+          Promise.resolve().then(() => this._checkpoint({ explicit: true })).catch(error => {
+            this.maintenanceError = error.code || error.message || 'CHAT_MAINTENANCE_FAILED'; this.queuePaused = true; this._changed();
+          });
+        }
+      } this._changed(); return transport;
     })();
     try { return await this.connecting; }
     catch (error) { this.connection = { state: ['CHATGPT_LOGIN_REQUIRED', 'ACCOUNT_CHANGED'].includes(error.code) ? 'auth-required' : 'error', reason: error.code || 'CHAT_CONNECTION_FAILED' }; this._changed(); throw error; }
@@ -682,19 +770,49 @@ class ChatService extends EventEmitter {
       this.pendingDispatch = { clientId: request.clientId, kind: 'send', at: operation.observedAt, textDigest: createHash('sha256').update(request.text).digest('hex'), imageIds: request.imageIds }; this._persistRecovery();
       if (this.storageError) throw fail('CHAT_RECOVERY_WRITE_FAILED');
       this.dispatchWatermarks ||= new Map(); this.dispatchWatermarks.set(request.clientId, prepared.operationWatermark);
+      const confirmProgress = this.options.getTaskProgress?.()?.begin();
+      const live = { transport, threadId: this.threadId, child: transport.child, revision: transport.authRevision };
+      const pending = this.pendingLive = new PendingEvents();
+      pending.owner = live;
+      this.live = null;
       let result;
-      try { nativeAttempted = true; result = await transport.send(this.threadId, { content: request.content, clientMessageId: request.clientId, model: prepared.model, effort: prepared.effort, additionalContext: context, outputSchema: PERSONA_ANSWER_SCHEMA }); }
-      catch (error) { this._usageFailure(request.clientId,error); local.status = error.executionState === 'not-executed' ? 'failed' : 'unknown'; if (local.status === 'failed') { this.clientOperations.delete(request.clientId); this.pendingDispatch = null; } else this.unknownExecution = true; this._persistRecovery(); throw error; }
+      try {
+        nativeAttempted = true;
+        result = await transport.send(live.threadId, { content: request.content, clientMessageId: request.clientId,
+          model: prepared.model, effort: prepared.effort, additionalContext: context, outputSchema: PERSONA_ANSWER_SCHEMA });
+        if (this.closing || this.closed || transport !== this.transport || live.threadId !== this.threadId ||
+            live.child !== transport.child || live.revision !== transport.authRevision || transport.authChanged ||
+            pending.overflow || result?.threadId !== live.threadId || !nativeId(result.id) ||
+            !(result.status === 'inProgress' || TERMINAL.has(result.status)) || result.id === this.activeTurnId ||
+            this.loadedVersions.has(result.id) || [...this.clientOperations.values()].some(op => op.turnId === result.id) ||
+            this.messageBuffer.some(message => message.turnId === result.id))
+          throw Object.assign(fail('CHAT_EXECUTION_UNKNOWN', '本次发送的回执无法核验，请先核对连接。'), { executionState: 'unknown' });
+      } catch (error) {
+        confirmProgress?.();
+        this._usageFailure(request.clientId, error);
+        local.status = error.executionState === 'not-executed' ? 'failed' : 'unknown';
+        if (local.status === 'failed') { this.clientOperations.delete(request.clientId); this.pendingDispatch = null; }
+        else {
+          // A previous terminal is not evidence about this unresolved RPC.
+          this.unknownExecution = true; this.activeTurnId = null; this.activeTurnStatus = 'unknown';
+        }
+        this._persistRecovery(); throw error;
+      } finally { this.pendingLive = null; }
       operation.delivered = true; operation.turnId = result.id; local.turnId = result.id; if (local.status === 'sending') local.status = 'submitted';
       this.pendingDispatch = null;
       this.loadedVersions.set(result.id, { observedAt: operation.observedAt, requestedModel: prepared.model, personaVersion: versions.persona,
         memoryViewVersions: { userView: versions.userView, facts: versions.facts } });
       this.lastSyncedWatermark = prepared.operationWatermark; this.contextWatermark = prepared.operationWatermark; this.contextDigest = digest; this.memorySyncFailure = null;
       this.memory.markSynced({ requestId: request.clientId, operationWatermark: prepared.operationWatermark });
-      this._clearSubmitted(request); this.activeTurnId = result.id; this.activeTurnStatus = result.status;
-      this.generating = result.status === 'inProgress'; this.unknownExecution = result.status === 'unknown';
-      this.estimatedUsed += cost + (context ? this._measure(context) : 0) + 1024; this._persistRecovery();
-      if (TERMINAL.has(result.status)) this._terminal(result);
+      this._clearSubmitted(request);
+      this.live = live; live.id = this.activeTurnId = result.id;
+      this.activeTurnStatus = 'inProgress'; this.generating = true;
+      this._usageTurn({ threadId: live.threadId, id: live.id, status: 'inProgress' });
+      this.estimatedUsed += cost + (context ? this._measure(context) : 0) + 1024;
+      for (const [kind, event] of pending.events) this._liveEvent(kind, event, true);
+      if (this.live && TERMINAL.has(result.status)) this._liveEvent('turn', result, true);
+      this._persistRecovery();
+      confirmProgress?.(result.threadId, result.id, live.writing === true);
       this._changed(); return this.getState();
     } catch (error) {
       if (!nativeAttempted && error.executionState !== 'unknown' && !this.transport?.unknownCreation) {
@@ -722,14 +840,14 @@ class ChatService extends EventEmitter {
     this._clearSubmitted(request); this.activeTurnId = result.id; this.activeTurnStatus = result.status; this.generating = result.status === 'inProgress'; this._changed(); return this.getState();
   }
   _terminal(event) {
-    for (const message of this.messageBuffer) if (message.role === 'assistant' && message.phase === 'final_answer' && (message.turnId === event.id || !message.turnId)) {
+    for (const message of this.messageBuffer) if (message.role === 'assistant' && message.phase === 'final_answer' && message.turnId === event.id) {
       const operation = [...this.clientOperations].find(([, value]) => value.turnId === event.id && value.kind === 'send');
       const userText = this.messageBuffer.filter(value => value.role === 'user' && (value.turnId === event.id || value.clientId === operation?.[0])).map(value => value.text).join('\n');
       if (operation) applyAnswerSignals(this.personaRuntime, decodePersonaAnswer(this.rawAnswers.get(message.id) || message.text, { partial: event.status !== 'completed' }), {
         requestId: operation[0], threadId: this.threadId, turnId: event.id, itemId: message.id, at: new Date().toISOString(), status: event.status, sourceVerified: true, userText });
     }
     this.budget?.complete({ threadId: this.threadId, turnId: event.id, status: event.status });
-    for (const message of this.messageBuffer) if (message.turnId === event.id || message.role === 'assistant' && message.status === 'streaming') message.status = event.status;
+    for (const message of this.messageBuffer) if (message.turnId === event.id) message.status = event.status;
     if (this.budget?.check().pending) this.checkpointPending = true; this._drain();
     this._scheduleDreamEvaluation();
   }
@@ -789,15 +907,37 @@ class ChatService extends EventEmitter {
     return this.transport.interrupt(this.threadId, this.activeTurnId);
   }
   async _hydrateThread() {
+    const transport = this.transport, threadId = this.threadId, revision = transport.authRevision, child = transport.child;
     const turns = [], cursors = new Set(); let cursor = null, bytes = 0, complete = false;
     for (let page = 0; page < 128; page++) {
-      const result = await this.transport.readOwnThread(this.threadId, { kind: 'thread/turns/list', cursor, limit: 50 });
-      if (!Array.isArray(result.data) || result.threadId !== this.threadId) throw fail('CHAT_SOURCE_INCOMPLETE');
+      const result = await transport.readOwnThread(threadId, { kind: 'thread/turns/list', cursor, limit: 50 });
+      if (this.closed || this.closing || transport !== this.transport || threadId !== this.threadId ||
+          child !== transport.child || revision !== transport.authRevision || transport.authChanged ||
+          !Array.isArray(result.data) || result.threadId !== threadId) throw fail('CHAT_SOURCE_INCOMPLETE');
       bytes += Buffer.byteLength(JSON.stringify(result.data)); if (bytes > 64 * 1024 * 1024) throw fail('CHAT_SOURCE_READ_BUDGET'); turns.push(...result.data);
       if (result.nextCursor == null && result.complete) { complete = true; break; }
       if (typeof result.nextCursor !== 'string' || cursors.has(result.nextCursor)) throw fail('CHAT_SOURCE_PAGINATION_INVALID'); cursors.add(result.nextCursor); cursor = result.nextCursor;
     }
     if (!complete) throw fail('CHAT_SOURCE_PAGE_BUDGET');
+    const ids = new Set(), items = new Set(), clients = new Set();
+    for (const turn of turns) {
+      if (!nativeId(turn.id) || ids.has(turn.id)) throw fail('CHAT_SOURCE_INCOMPLETE');
+      ids.add(turn.id);
+      for (const item of turn.items || []) {
+        const clientTurn = this.clientOperations.get(item.clientId)?.turnId;
+        if (this.pendingDispatch?.kind === 'send' && item.clientId === this.pendingDispatch.clientId &&
+            (this.loadedVersions.has(turn.id) || [...this.clientOperations].some(([id, op]) =>
+              id !== item.clientId && op.kind === 'send' && op.turnId === turn.id))) throw fail('CHAT_EXECUTION_UNKNOWN');
+        if (!nativeId(item.id) || items.has(item.id) || (item.turnId != null && item.turnId !== turn.id) ||
+            (item.clientId && (clients.has(item.clientId) || (clientTurn && clientTurn !== turn.id)))) throw fail('CHAT_SOURCE_INCOMPLETE');
+        items.add(item.id);
+        if (item.clientId) clients.add(item.clientId);
+      }
+    }
+    const last = turns.at(-1);
+    // Reconciliation must not mint a live owner or discard the current one
+    // if its authenticated request is still running on the same pipe.
+    if (!last || last.id !== this.live?.id || last.status !== 'inProgress') this.live = null;
     this.messageBuffer = []; this.rawAnswers.clear(); this.budget = new SessionBudget({ threadId: this.threadId, countTokens: this.options.countTokens }); this.estimatedUsed = 4096;
     for (const turn of turns) {
       for (const item of turn.items || []) {
@@ -808,7 +948,6 @@ class ChatService extends EventEmitter {
       this.budget.complete({ threadId: this.threadId, turnId: turn.id, status: turn.status });
       const usageId=this.usageLedger?.forTurn(this.threadId,turn.id);if(usageId&&TERMINAL.has(turn.status))this.usageLedger.settle(usageId,{status:turn.status});
     }
-    const last = turns.at(-1);
     if (last) { this.activeTurnId = last.id; this.activeTurnStatus = last.status; this.generating = last.status === 'inProgress'; this.unknownExecution = !TERMINAL.has(last.status) && !this.generating;
       if (this.transport.active) this.transport.active.set(this.threadId, { threadId: this.threadId, id: last.id, status: last.status });
     } else if (this.activeTurnId) this.unknownExecution = true;
@@ -953,9 +1092,9 @@ class ChatService extends EventEmitter {
     finally { this.checkpointRunning = null; this._drain(); this._scheduleDreamEvaluation(); }
   }
   async maintenance(input = {}) {
-    inputObject(input, ['action']); const action = input.action || 'status';
+    inputObject(input, ['action', 'taskId', 'acknowledgeDuplicateUsage']); const action = input.action || 'status';
     if (this.reconcileRunning && action !== 'status') throw fail('CHAT_REQUEST_PENDING', '正在核对聊天，请等待完成后再发送或整理；输入仍保留。');
-    if (action === 'status') return { ...(this.workflow?.status() || { state: 'idle' }), reason: this.maintenanceError || undefined, queued: this.queued.length };
+    if (action === 'status') { const task = this.workflow?.status() || { state: 'idle' }; return { ...task, reason: this.maintenanceError || task.reason, queued: this.queued.length }; }
     if (action === 'stop') { this.workflow?.stop(); this.queuePaused = true; this._changed(); return this.maintenance({ action: 'status' }); }
     if (action === 'repair') {
       if (this.generating || this.busy || this.checkpointRunning) throw fail('CHAT_REQUEST_PENDING');
@@ -967,7 +1106,22 @@ class ChatService extends EventEmitter {
       await this._ensureConnected(); return this.getState();
     }
     await this._ensureConnected();
-    if (action === 'resume') { this._requireContextReady(); this.queuePaused = false; await this.workflow.resume?.(); if (this.activeTurnId) return this._checkpoint(); this._drain(); return this.getState(); }
+    if (action === 'retry-unknown') {
+      if (this.generating || this.unknownExecution || this.busy || this.checkpointRunning) throw fail('CHAT_REQUEST_PENDING');
+      const task = this.workflow.status();
+      if (task.threadId !== this.threadId || task.cutoffTurnId !== this.activeTurnId || !TERMINAL.has(this.activeTurnStatus)) throw fail('CHAT_MAINTENANCE_RETRY_NOT_ALLOWED');
+      this.workflow.authorizeLegacyRetry({ taskId: input.taskId, acknowledgeDuplicateUsage: input.acknowledgeDuplicateUsage });
+      this.queuePaused = false; this.maintenanceError = null;
+      return this._checkpoint({ explicit: true });
+    }
+    if (action === 'resume') {
+      const task = this.workflow.status(), resumingArchived = !!task.id && !!task.completed?.archive &&
+        task.threadId === this.threadId && task.cutoffTurnId === this.activeTurnId && ['paused', 'failed', 'unknown'].includes(task.state);
+      if (!resumingArchived) this._requireContextReady();
+      this.queuePaused = false; await this.workflow.resume?.();
+      if (this.activeTurnId) return this._checkpoint({ explicit: resumingArchived });
+      this._drain(); return this.getState();
+    }
     if (['checkpoint', 'new-conversation'].includes(action)) return this._checkpoint({ explicit: true });
     throw fail('CHAT_INPUT_INVALID');
   }
@@ -1137,6 +1291,8 @@ class ChatService extends EventEmitter {
   }
   async prepareClose() {
     if (this.closing) return;
+    this.live = null;
+    this.options.getTaskProgress?.()?.clear();
     this.closing = true; this.queuePaused = true; clearTimeout(this.dreamTimer); this._stopHistoryBootstrap(); this.workflow?.cancelDream?.();
     if (this.generating || this.unknownExecution || this.busy) {
       let timer;
@@ -1152,6 +1308,18 @@ class ChatService extends EventEmitter {
     }
     this._persistRecovery(); return { terminalConfirmed: !this.unknownExecution, executionState: this.unknownExecution ? 'unknown' : this.activeTurnStatus || 'idle' };
   }
-  close() { if (this.closed) return this.closeResult; clearTimeout(this.dreamTimer); this._stopHistoryBootstrap(); this.workflow?.cancelDream?.(); this._persistRecovery(); if (this.storageError === 'CHAT_RECOVERY_WRITE_FAILED') throw fail(this.storageError); this.closed = true; this.workflow?.stop(); this.transport?.close(); this.closeResult=Promise.resolve(this.history?.close?.()); return this.closeResult; }
+  close() {
+    if (this.closed) return this.closeResult;
+    this.live = null;
+    this.options.getTaskProgress?.()?.clear();
+    clearTimeout(this.dreamTimer); this._stopHistoryBootstrap(); this.workflow?.cancelDream?.();
+    // Retry both metadata writes after a temporary disk or sharing error.
+    if (this.storageError === 'CHAT_RECOVERY_WRITE_FAILED') this.storageError = null;
+    this._persistRecovery();
+    if (this.storageError === 'CHAT_RECOVERY_WRITE_FAILED') throw fail(this.storageError);
+    this.closed = true; this.workflow?.stop(); this.transport?.close();
+    this.closeResult = Promise.resolve(this.history?.close?.());
+    return this.closeResult;
+  }
 }
 module.exports = { ChatService, inputObject, selectProjectDirectory, DEFAULT_MODEL, DEFAULT_EFFORT, BASE_INSTRUCTIONS };

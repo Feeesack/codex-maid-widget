@@ -8,6 +8,32 @@ A small desktop companion for Codex. It shows your remaining quota and local tok
 
 <img src="assets/icons/app-128.png" width="72" alt="Codex Maid Widget application icon">
 
+**Happy New Year!** Thank you for trying the widget, reporting bugs and contributing fixes.
+
+## Download and install 0.5.40
+
+[Release page](https://github.com/Feeesack/codex-maid-widget/releases/tag/v0.5.40) · [Release notes](docs/releases/0.5.40.md#english) · [SHA256SUMS](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/SHA256SUMS) · [Changelog](CHANGELOG.md)
+
+In 0.5.40, you can resize the bubble independently of the character and see the five-hour and weekly quotas on separate arcs. An optional progress indicator follows your current companion chat. Quota refreshes now skip plugin marketplace sync and clean up their own child processes to reduce leftover Git processes.
+
+| Platform | Download | First launch |
+| --- | --- | --- |
+| Windows x64 | [Codex-Maid-Widget-0.5.40-windows-x64-setup.exe](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/Codex-Maid-Widget-0.5.40-windows-x64-setup.exe) | Run the installer and open the widget from Start. |
+| macOS 13 or later, Apple Silicon and Intel | [Codex-Maid-Widget-0.5.40-macOS-universal.pkg](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/Codex-Maid-Widget-0.5.40-macOS-universal.pkg) | Install the package and open the widget from Applications. |
+| Ubuntu 24.04 LTS amd64, experimental X11 preview | [codex-maid-widget_0.5.40-rc1_amd64.deb](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.40/codex-maid-widget_0.5.40-rc1_amd64.deb) | Install with `sudo apt install ./codex-maid-widget_0.5.40-rc1_amd64.deb`. Run `codex-maid-widget --demo` as a regular user. |
+
+**Before installing**, download the installer and `SHA256SUMS` from the same release. In the download directory, run the command for your system and compare the full hash with the line for that filename. Stop if the values differ.
+
+- Windows PowerShell — `Get-FileHash -Algorithm SHA256 .\Codex-Maid-Widget-0.5.40-windows-x64-setup.exe`
+- macOS — `shasum -a 256 Codex-Maid-Widget-0.5.40-macOS-universal.pkg`
+- Ubuntu — `sha256sum codex-maid-widget_0.5.40-rc1_amd64.deb`
+
+Checksums help detect damaged downloads. Check the repository and release tag as well. The Windows and Ubuntu installers are unsigned. The Mac app uses an ad-hoc signature. The package has no Developer ID signature or Apple notarization.
+
+**For live quota**, install Codex separately and sign in. On Windows and macOS, start with the Codex desktop app. On Ubuntu, make the signed-in Codex CLI available to the desktop launcher. The widget includes its own runtime. You can use it without a source checkout or a separate Node.js installation. Open Settings with the gear or right-click the character. Choose **简体中文 / English** under **Interface language**. Chinese is the default.
+
+**Ubuntu preview** runs in a standalone X11 window. Select a conversation manually. It can request XWayland when available. Native Wayland positioning, automatic conversation detection, following Codex startup and attaching to the Codex window are unsupported. Without a tray, run `codex-maid-widget --settings` to show, reset or quit the widget. The Debian version is `0.5.40~rc1`. See the [Ubuntu guide](docs/UBUNTU.md) for setup, recovery and removal.
+
 ## See it in action
 
 These screenshots show the 0.3.48 Windows interface with **synthetic demo data**. Account names, conversation names, quota values and repository counts are examples. The current settings and companion-chat interfaces have changed. Click an image to view it at full size.
@@ -20,44 +46,20 @@ These screenshots show the 0.3.48 Windows interface with **synthetic demo data**
 | --- | --- | --- |
 | [<img src="docs/screenshots/release-0.3.48-pages.png" width="270" alt="Bubble-page order, visibility and startup default settings">](docs/screenshots/release-0.3.48-pages.png) | [<img src="docs/screenshots/release-0.3.48-appearance.png" width="270" alt="Appearance settings with independent bottom and side hiding sliders and sound selection">](docs/screenshots/release-0.3.48-appearance.png) | [<img src="docs/screenshots/release-0.3.48-characters.png" width="270" alt="Character library with the two new dragon-girl poses and original characters">](docs/screenshots/release-0.3.48-characters.png) |
 
-## Download and install
-
-**v0.5.14 is released.** Windows x64 and macOS 13+ universal installers are available. This release adds companion chat and persistent memory, archive and usage management, clearer settings, upgrade-safe chat recovery, and reset forecasts with public announcement reminders.
-
-| Platform | Installer |
-| --- | --- |
-| Windows x64 | [Windows installer (.exe)](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.14/Codex-Maid-Widget-0.5.14-windows-x64-setup.exe) |
-| macOS 13+, Apple Silicon and Intel | [Universal Mac installer (.pkg)](https://github.com/Feeesack/codex-maid-widget/releases/download/v0.5.14/Codex-Maid-Widget-0.5.14-macOS-universal.pkg) |
-
-Release notes and SHA-256 checksums are on the [Releases](https://github.com/Feeesack/codex-maid-widget/releases) page. The installers include the runtime and optional local Codex plugin, so you don't need to install Node.js or npm, or download the source.
-
-The current source maintenance version is **0.5.15**. It fixes chat-project relocation and updates CI fixtures; the downloads above remain the released **v0.5.14** packages. See the [changelog](CHANGELOG.md).
-
-The [0.3.48 release notes](docs/releases/0.3.48.md) bring together the changes since 0.3.21: paired press/release interactions; five sound choices including DSH Duck; multi-account reset reminders; two new dragon-girl poses; conversation context, compaction and Git status; Motion mirroring; Hugeicons controls; page ordering and visibility; live appearance and corner-hiding previews; and Windows installation-path fixes. Sound sources and their separate license scopes are documented in [audio provenance](docs/interaction-audio.md).
-
-The [0.5.14 release notes](docs/releases/0.5.14.md) describe this release, and the [changelog](CHANGELOG.md) records its preceding local updates. Windows settings, imported characters and original assets are retained. The macOS universal installer has completed native installation and startup checks on Apple Silicon and Intel; hands-on acceptance for Spaces, full screen, multiple displays, Retina, audio and login sessions remains separate.
-
-1. Install and sign in to the official Codex desktop app to see real account quota.
-2. Run the installer, then open Codex Maid Widget from the Windows Start menu or macOS Applications folder.
-3. Use the gear button, right-click the character, or open the system tray/menu bar menu to adjust settings.
-
-From 0.3.49, choose **简体中文 / English** under **Interface language** at the top of Settings. Changes apply immediately and persist across restarts. Chinese remains the default; English has layouts adapted for longer labels. Custom phrases, names and project titles stay as written.
-
-The installers don't yet have developer distribution certificates. The Mac app is ad-hoc signed, and the package has not been notarized by Apple. Your operating system may ask you to confirm its source. Use the downloads from this repository's Releases page and check the supplied checksum.
-
 ## Features
 
 - Quota percentages and reset countdowns, with support for multiple quota buckets. Updates happen automatically, or when you click refresh.
 - Local token totals for today, this week, and the most recently completed turn.
 - A bounce and optional short sound when the widget sees a newly completed turn: “duang.” You can also click the character or use a shortcut to trigger it yourself.
-- Automatic startup alongside Codex. A login helper waits in the background, opens the widget when Codex starts, and closes it after Codex fully quits. You can turn this off in settings.
+- On Windows and macOS, automatic startup alongside Codex. A login helper waits in the background, opens the widget when Codex starts, and closes it after Codex fully quits. You can turn this off in settings.
 - Four built-in characters, a local image library, custom phrases, and bubble colors that match the character.
+- Set the bubble size from 80% to 140% under Bubble & display. The companion stays in place when there is room. Near an edge, the widget shifts to keep its controls visible. On small desktops, the bubble shrinks first. The companion scales down only if its own canvas needs more room. Both return to your chosen sizes when space allows.
 - Optional text and image chat through your signed-in Codex account, with streamed replies, interruption, model selection and a dedicated companion project. Chat and model-based maintenance consume account quota; no separate API key is needed.
 - Persistent persona, user-preference and fact records, checkpoint archives with original images, offline history search and controlled handoff to a new conversation. Archive titles, tags, favorites and hidden state use separate metadata, preserving original records.
 - Seven chat-management pages: current chat, usage, archive history, memory, handoff and maintenance, dream maintenance, and project/model settings. Native chat token records are separate from the widget's device-wide log totals; missing measurements remain unknown.
 - A readable chat bubble and expandable writing card that preserve the same input field, draft, selection and input-method composition. Enter adds a line, Ctrl/Cmd+Enter sends, and Escape collapses the card.
 - Five settings categories, bilingual navigation and draft preservation. Chat reconciliation reports progress and specific errors; compatible capacity proofs can survive program or CLI upgrades without replaying an unknown request or silently switching threads.
-- A reset forecast page that prioritizes explicit Tibo signals and real target countdowns, with secondary 24/48-hour odds, the last confirmed reset and freshness status, using data from [codex-reset.com](https://codex-reset.com/). Community forecasts do not guarantee a reset or replace your real account quota. See the [0.5.14 release notes](docs/releases/0.5.14.md).
+- A reset forecast page that prioritizes explicit Tibo signals and real target countdowns, with secondary 24/48-hour odds, the last confirmed reset and freshness status, using data from [codex-reset.com](https://codex-reset.com/). Community forecasts do not guarantee a reset or replace your real account quota.
 - Reset reminders read bounded public announcement and observation data from `codex-reset.com`, show source citations, announcement/observation deadlines and stale/offline state, and keep announcement, observation, Tibo self-report and real quota confirmation separate. Each observed account gets a five-hour expiry reminder with widget text, four bounces in one second and one short sound; reminders deduplicate, can be disabled, and never block startup when the network is unavailable.
 - Dragging with a fixed character size, bottom-corner snapping, mirrored layouts, size and opacity settings, always-on-top, click-through, and remembered window placement. The character turns as you drag it across the screen's midpoint.
 - Optional display inside the Codex window. On Windows, the character is attached to the main window and moves, minimizes and restores with it. On macOS, a separate widget window follows Codex's bounds and visibility.
@@ -65,8 +67,8 @@ The installers don't yet have developer distribution certificates. The Mac app i
 - Bubble auto-collapse after 3, 5, 10, 30 or 60 seconds, or keep it visible. The default is 5 seconds; saved choices are retained on upgrade.
 - Always-on breathing, bouncing, rolling numbers, and a shimmer on quota values. Sound is optional.
 - An optional local MCP plugin so Codex can read widget status, refresh quota, show or hide the widget, trigger a bounce, or open settings.
-- The conversation page shows the selected conversation's name and project, context usage, Git uncommitted-file count and recorded compaction count. Turn to the page or click its bubble to read; there is no extra conversation polling. Automatic detection has a manual fallback listing up to 30 recent eligible local conversations. Compaction counts combine automatic and manual operations confirmed by local checkpoints; incomplete history is marked. The Git number counts uncommitted worktree files, including untracked files, rather than commits waiting to be pushed.
-- The account page records accounts observed on this device, with profile nicknames, available workspace names and editable local aliases. Missing nicknames are explicitly marked; email addresses are not used as nicknames. Display metadata stays local and out of MCP. Each observed five-hour window has a reset progress bar and countdown. A reset reminder shows widget text, four bounces in one second and one short sound. Historical estimates require login to confirm; sound and reminders can be disabled. This is a local record of observed accounts, not an account switcher or simultaneous live connection to all accounts.
+- The conversation page shows the selected conversation's name and project, context usage, Git uncommitted-file count and recorded compaction count. Turn to the page or click its bubble to read; there is no extra conversation polling. Choose from up to 30 recent eligible local conversations. Windows and macOS also support automatic detection. Compaction counts combine automatic and manual operations confirmed by local checkpoints; incomplete history is marked. The Git number counts uncommitted worktree files, including untracked files, rather than commits waiting to be pushed.
+- The account page records accounts observed on this device, with profile nicknames, available workspace names and editable local aliases. Missing nicknames are explicitly marked; email addresses are not used as nicknames. Display metadata stays local and out of MCP. The top arc shows the remaining five-hour quota. The lower arc shows the remaining weekly quota. A weekly-only account gets one continuous ring. Check the two reset times beside the ring. A hollow outline means the deadline has passed and a fresh reading is needed. A reset reminder shows widget text, four bounces in one second and one short sound. Historical estimates require login to confirm; sound and reminders can be disabled. This is a local record of observed accounts, not an account switcher or simultaneous live connection to all accounts.
 - Press and release have separate animations and matching audio. Rapid clicks continue from the displayed pose; dragging holds the pressed pose until release. Five sound choices and a mute-aware preview are available in settings.
 - Bubble pages can be reordered, hidden and assigned a startup default. SortableJS handles card dragging, with keyboard ordering also supported. Previous/next arrows follow the configured visible order in both directions.
 - Size and opacity preview continuously while dragging. Corner-peeking settings provide independent bottom and side hiding sliders from 0% to 200%, defaulting to 50% and 100%; saved choices are retained. Motion animates mirroring, and Hugeicons supplies the toolbar and page-editor controls.
@@ -75,18 +77,22 @@ Quota percentages come from the account currently signed in to Codex. Token tota
 
 ## Controls
 
+In Bubble & display, set the bubble size to 80%–140% independently of the character. The top segment of the account ring shows the five-hour window. The bottom segment shows the weekly window. The lit portions show remaining quota.
+
+Use the tray menu to show companion chat progress for the current session. On Linux the same option appears in the Settings window menu. It starts off and displays only five fixed states for chats initiated by the companion. No conversation text or command output is sent to this indicator. Turn it off in the menu or use `Ctrl+Alt+J` when the shortcut is available.
+
 | Action | Control |
 | --- | --- |
 | Move | Drag the character or bubble |
 | Refresh | Click the bubble or refresh button |
-| Change bubble view | Previous/next arrows: quota, conversation, accounts, today, week, last turn, phrases, reset forecast, and optional companion chat; order and visibility are configurable |
+| Change bubble view | Use the arrows to cycle through quota, conversation, accounts, today, week, last turn, phrases, reset forecast, IP purity and optional companion chat. Order and visibility are configurable. |
 | Companion chat | Enable the chat page in Settings, create or resume its project, then open the edit button or chat-management window |
-| Write / send | Enter adds a line; Ctrl+Enter on Windows or Cmd+Enter on Mac sends; Escape collapses the writing card |
+| Write / send | Enter adds a line; Ctrl+Enter on Windows and Ubuntu or Cmd+Enter on Mac sends; Escape collapses the writing card |
 | Bounce / interaction | Click the character or heart; press `Q` or Space while focused |
 | Settings | Gear, right-click, or tray/menu bar |
-| Show / hide | Windows `Ctrl+Alt+M`; Mac `Control+Option+M` |
-| Bounce | Windows `Ctrl+Alt+Q`; Mac `Control+Option+Q` |
-| Toggle click-through | Windows `Ctrl+Alt+Shift+M`; Mac `Control+Option+Shift+M` |
+| Show / hide | Windows and Ubuntu `Ctrl+Alt+M`; Mac `Control+Option+M` |
+| Bounce | Windows and Ubuntu `Ctrl+Alt+Q`; Mac `Control+Option+Q` |
+| Toggle click-through | Windows and Ubuntu `Ctrl+Alt+Shift+M`; Mac `Control+Option+Shift+M` |
 | Restore position / quit | Tray/menu bar menu |
 
 If another app uses the same shortcut, you can use the tray/menu bar instead. Hover over the character to show a bubble that has been automatically hidden.
@@ -99,13 +105,13 @@ On macOS, the equivalent option is labelled **Show only inside the Codex window*
 
 Enable **Peek from a bottom corner** (**底角吸附时只露头部**) to tuck the character behind the side and bottom edges at either bottom corner. Dragging inward gradually brings the full character into view; dragging outward keeps it following the pointer. Releasing near a bottom corner snaps it back with a short settling animation. Other edges do not attract the widget. This works in desktop mode and inside Codex.
 
-### Automatic startup
+### Automatic startup on Windows and macOS
 
 Open the widget once after installation to register the login helper for your user account. **Follow Codex desktop** is on by default: the helper starts when you log in, waits for Codex, then opens the widget. Sending Codex to the background doesn't count as quitting it. If you quit the widget yourself, it stays closed until a new Codex desktop session starts.
 
 Turning off the follow setting removes the helper's login registration. If the operating system blocks background startup, the settings page will report it. Check Startup Apps on Windows or Login Items & Extensions on macOS.
 
-### Optional Codex tools
+### Optional Codex tools on Windows and macOS
 
 - **Windows:** select “Connect Codex plugin” at the end of installation, or use its Start menu shortcut.
 - **macOS:** choose **Connect Codex tools…** (**连接 Codex 工具…**) from the widget's menu bar menu, or use the installed connection launcher.
@@ -117,6 +123,8 @@ Before uninstalling a connected widget, use **Disconnect Codex plugin** in the W
 ## Data and privacy
 
 Quota and device-wide usage displays read the local Codex app-server and numeric metadata from local session records; those displays do not send model prompts. The app asks for no separate API key and has no application analytics.
+
+The **IP purity** page contacts `ippure.com` and `my.ippure.com` in an isolated browser session on first display or refresh. Those services can see your public IP address and browser or network fingerprints. Hide the page in Settings to disable the check. The local control interface reports only the check status, time and result availability.
 
 Companion chat is optional and uses your signed-in ChatGPT account through Codex. Sending a message transmits its text, attached images and the relevant project memory to the model service. Checkpoint and dream maintenance also make model requests and consume account quota. After creating a companion project, review the dream mode in its maintenance page: automatic mode can run when its idle, quota and maintenance conditions are met; choose manual mode if you want to start those jobs yourself. The displayed dream budget is an estimate, not a guaranteed charge limit.
 
@@ -132,9 +140,9 @@ Please remove account details, credentials, personal paths, and conversation con
 
 ## Build from source
 
-You'll need Node.js **22.12 or newer** and a development environment for the platform you're building. The lockfiles pin dependency versions.
+Use **Node.js 24** and the [build tools for the target platform](docs/BUILDING.md). The lockfiles pin dependency versions. Follow the [Ubuntu build and test guide](docs/UBUNTU.md#build-and-check) for the Debian package.
 
-Windows, from the repository root:
+For Windows, run these commands from the repository root.
 
 ```powershell
 npm ci
@@ -144,7 +152,7 @@ npm run build
 node distribution/windows/build.cjs
 ```
 
-macOS, on a Mac:
+For macOS, run these commands on a Mac.
 
 ```sh
 cd macos
@@ -154,18 +162,20 @@ npm test
 npm run build:installer
 ```
 
-Windows and macOS use the same release version. The build stops if their manifests disagree. Packaging instructions are in [distribution/README.md](distribution/README.md); contribution notes are in [CONTRIBUTING.md](CONTRIBUTING.md).
+The root and macOS manifests must agree on the release version. See the [packaging guide](distribution/README.md) and [contribution notes](CONTRIBUTING.md).
 
 ## Testing
 
-Windows 0.5.14 has local evidence for matching main-app, helper and MCP versions, non-demo quota, local controls and protected user data. The latest focused regression passed 47 tests; the isolated bubble check passed 12 scenarios with 24 screenshots across both source trees, two languages and three sizes. The preceding recovery regression passed 157 tests. These results cover their stated changes and do not establish a new full-suite pass.
+Local Windows checks covered the 0.5.40 app, background helper, live quota, local controls and bundled MCP communication. Settings and imported characters survived the upgrade. No Git processes from quota queries remained after three observed automatic refreshes. Separate tests covered early process exits, display scaling, corner snapping and synthetic chat events. The widget leaves pre-existing processes and directories alone.
 
-The worker shutdown lifecycle fix passes the focused service regression with the real semantic backend; the former native V8 crash did not recur. The complete cross-platform suite still has local window-fixture and platform-environment failures, so this release is not presented as a full-suite pass. Full real-chat workflows, Terra sending, input-focus feel and long-term memory quality still need user feedback.
-
-CI does not replace hands-on Mac acceptance for multiple monitors, Spaces, full screen, Retina, audio and login sessions. Subjective sound and animation feel, real five-hour reset reminders and Windows sign-out/sign-in also need hands-on acceptance.
+See the [release notes](docs/releases/0.5.40.md#english) and [GitHub Actions](https://github.com/Feeesack/codex-maid-widget/actions) for native macOS and Ubuntu builds and automated checks. Hands-on testing is still needed for Mac Spaces, full screen, Retina, multiple displays, audio and login sessions, as well as physical GPU rendering, GNOME extensions and XWayland on Ubuntu. Live account behavior on both platforms also needs a device check.
 
 ## Acknowledgements and licenses
 
+- Thanks to [ICsuki](https://github.com/Feeesack/codex-maid-widget/pull/9) for independent bubble sizing and the split quota ring.
+- Thanks to [Here-aperon](https://github.com/Feeesack/codex-maid-widget/pull/11) for suggesting optional progress feedback. This version shows five fixed states for companion chats.
+- Thanks to the reporter of [#10](https://github.com/Feeesack/codex-maid-widget/issues/10) and to 王虾米 for the patch that skips marketplace sync during quota checks.
+- Thanks to everyone who requested and contributed Ubuntu support in [#3](https://github.com/Feeesack/codex-maid-widget/issues/3).
 - The original mint maid, lilac dragon maid and app icon artwork were generated with **GPTimage2.5**, as stated by the project author. These materials use [CC BY 4.0](licenses/CC-BY-4.0.txt); credit **Codex Maid Widget contributors** and link to this repository when reusing them. The user supplied the two 小龙娘 images and authorized their names and built-in use in this project; no additional copyright or reuse license is asserted for them. See [asset provenance](docs/asset-provenance.md) and [artwork scope](ARTWORK_LICENSE.md).
 - Thanks to the maintainers and contributors of [MeteorNOX/DeepSeek-Balance-Whale-Widget](https://github.com/MeteorNOX/DeepSeek-Balance-Whale-Widget), the DeepSeek/DSH whale widget. Its companion, speech bubble, drag-and-snap behavior and interactions inspired this project. The new dragon-girl expressions take inspiration from its round cheeks, large eyes and slightly lowered brows while keeping this project's GPT dragon-girl features. DSH Duck sound sources and their separate rights scope are recorded in [audio provenance](docs/interaction-audio.md).
 - [Yang-huai406/Codex-Whale-Public](https://github.com/Yang-huai406/Codex-Whale-Public) was another reference for a Codex desktop companion. The visibility recovery module adapts its MIT-licensed implementation and retains the license notice. The interface, artwork and quota reader are separate.

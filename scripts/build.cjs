@@ -48,7 +48,11 @@ function readLocalInteractionOverlay(file, root = path.join(__dirname, '..')) {
   return bytes;
 }
 
-async function build({ out, localInteractionSamples } = {}) {
+async function build({ out, localInteractionSamples, platform = 'win32' } = {}) {
+  if (!['win32', 'linux'].includes(platform)) throw new Error('Unsupported portable platform');
+  if (platform === 'linux' && (process.platform !== 'linux' || process.arch !== 'x64')) {
+    throw new Error('Build the Linux x64 application on Linux x64 with its native npm dependencies');
+  }
   const { packager } = await import('@electron/packager');
   const root = path.join(__dirname,'..');
   const { checkVersions } = require('../distribution/check-versions.cjs');
@@ -58,19 +62,23 @@ async function build({ out, localInteractionSamples } = {}) {
   for (const file of runtimeFiles) {
     if (!fs.statSync(path.join(root, file)).isFile()) throw new Error(`Missing runtime license or manifest: ${file}`);
   }
-  const output = await packager({ dir: root, out: out || path.join(root,'release'), name: 'Codex-Maid-Widget', executableName: 'Codex-Maid-Widget',
-    platform: 'win32', arch: 'x64', overwrite: true, asar: true, icon: path.join(root,'assets','app-icon.ico'),
+  const output = await packager({ dir: root, out: out || path.join(root,'release'), name: 'Codex-Maid-Widget',
+    executableName: platform === 'linux' ? 'codex-maid-widget' : 'Codex-Maid-Widget',
+    platform, arch: 'x64', overwrite: true, asar: true,
+    ...(platform === 'win32' ? { icon: path.join(root, 'assets', 'app-icon.ico'),
+      win32metadata: { ProductName: 'Codex Maid Widget', FileDescription: 'Codex 女仆额度挂件',
+        'application-manifest': path.join(root, 'distribution/windows/application.manifest') } } : {}),
     electronVersion: require('electron/package.json').version,
     // Validate the cached runtime against the pinned npm package's checksums.
     // Avoid an unnecessary online SHASUMS request when the runtime is already present.
     download: { checksums: require('electron/checksums.json') },
     ignore: file => !isRuntimePath(file),
     afterCopy: [async ({ buildPath }) => {
+      if (platform === 'win32') require('./build-quota-launcher.cjs').stageQuotaLauncher({ resources: path.dirname(buildPath) });
       if (localOverlay) fs.writeFileSync(path.join(buildPath, 'src', 'local-interaction-samples.js'), localOverlay);
-      require('./chat-runtime-resources.cjs').stageRuntimeResources({root,resources:path.dirname(buildPath),platform:'win32',arch:'x64'});
+      require('./chat-runtime-resources.cjs').stageRuntimeResources({root,resources:path.dirname(buildPath),platform,arch:'x64'});
     }],
-    appVersion: version, win32metadata: { ProductName: 'Codex Maid Widget', FileDescription: 'Codex 女仆额度挂件',
-      'application-manifest': path.join(root, 'distribution/windows/application.manifest') } });
+    appVersion: version });
   const { extractFile } = await import('@electron/asar');
   const archive = path.join(output[0], 'resources', 'app.asar');
   await verifyRuntimeArchive(archive);
@@ -80,6 +88,7 @@ async function build({ out, localInteractionSamples } = {}) {
   const expectedLocal = localOverlay || fs.readFileSync(path.join(root, 'src/local-interaction-samples.js'));
   if (!packedLocal.equals(expectedLocal)) throw new Error('Local audio overlay differs from the selected build input');
   console.log('Verified portable app v'+packed.version+': '+output[0]);
+  return output[0];
 }
 if (require.main === module) build().catch(error => { console.error(error.message); process.exitCode = 1; });
 module.exports = { build, isRuntimePath, verifyRuntimeArchive, readLocalInteractionOverlay };

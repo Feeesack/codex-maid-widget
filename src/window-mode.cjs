@@ -40,7 +40,8 @@ function normalizedSnapshot(value, { screen, previousHost, widgetPid = process.p
 }
 
 class CodexWindowMode {
-  constructor({ widget, screen, getSize, onStatus = () => {}, onRecreate = () => {}, platform = process.platform,
+  constructor({ widget, screen, getSize, setDesktopBounds = bounds => widget.setBounds(bounds),
+    onStatus = () => {}, onRecreate = () => {}, platform = process.platform,
     allowNativeChild = true,
     providerFactory = () => new CodexWindowProvider({ widgetHandle: widget.getNativeWindowHandle() }),
     topmostProviderFactory = () => new CodexWindowProvider({ widgetHandle: widget.getNativeWindowHandle() }),
@@ -84,7 +85,9 @@ class CodexWindowMode {
       visibilityFollowsHost: platform === 'win32' && allowNativeChild === false,
       getBounds: () => this.nativeChild && this.lastProjected ? { ...this.lastProjected } : widget.getBounds(), getSize,
       setBounds: bounds => {
-        if (this.nativeChild) this.project(bounds); else widget.setBounds(bounds);
+        if (this.nativeChild) this.project(bounds);
+        else if (this.enabled) widget.setBounds(bounds);
+        else setDesktopBounds(bounds); // also fit after an asynchronous detach
       },
       show: () => {
         if (this.enabled) this.visibility.update();

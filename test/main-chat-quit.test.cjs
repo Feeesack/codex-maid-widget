@@ -29,7 +29,8 @@ function harness(variant, { service = null, draftResponse = 0 } = {}) {
   };
   const context = vm.createContext({
     app, chatService: service, chatWindow: null, widget: { marker: 'isolated widget' },
-    chatQuitPreparing: false, chatQuitPrepared: false, quitting: false,
+    chatQuitPreparing: false, chatQuitPrepared: false, quitting: false, quotaQuitPending: false,
+    ipPuritySource: cleanup('ip'),
     dialog: {
       showMessageBoxSync(_owner, options) { notices.push({ kind: 'draft', options }); return draftResponse; },
       showErrorBox(title, detail) { notices.push({ kind: 'unconfirmed', title, detail }); },
@@ -68,6 +69,27 @@ function serviceFixture(overrides = {}) {
 }
 
 for (const variant of variants) {
+  for (const failed of [false, true]) {
+    test(`${variant.name}: repeated quit waits once for quota cleanup, including failure=${failed}`, async () => {
+      const s = serviceFixture();
+      const h = harness(variant, { service: s.service });
+      const cleanup = Promise.withResolvers();
+      h.context.source.close = () => { h.calls.push('quota'); return cleanup.promise; };
+      assert.equal(h.emit().prevented, true);
+      await flush();
+      assert.equal(h.context.quotaQuitPending, true);
+      assert.equal(h.emit().prevented, true);
+      assert.deepEqual(s.calls, ['prepare', 'close']);
+      assert.equal(h.quitCalls, 1);
+      if (failed) cleanup.reject(new Error('fixture'));
+      else cleanup.resolve();
+      await flush();
+      assert.equal(h.quitCalls, 2);
+      assert.equal(h.events.at(-1).prevented, false);
+      for (const name of ['quota', 'ip', 'control']) assert.equal(h.calls.filter(call => call === name).length, 1);
+    });
+  }
+
   test(`${variant.name}: unopened chat retains synchronous quit without chat initialization`, () => {
     const h = harness(variant);
     assert.equal(h.emit().prevented, false);

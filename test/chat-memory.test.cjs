@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { MemoryStore } = require('../src/chat-memory.cjs');
+const { MemoryStore, automaticGrowthTrigger, hasSupportedEvidence, compareArchivedEvidence, isRevisionExclusion } = require('../src/chat-memory.cjs');
 const { LIMITS } = require('../src/chat-policy.cjs');
 
 // Every dependency and path is explicit. The meter is a synthetic unit counter,
@@ -15,7 +15,7 @@ function fixture(t, options = {}) {
   fs.mkdirSync(root);
   t.after(() => { const resolved = fs.realpathSync(path.resolve(sandbox)); assert.equal(fs.realpathSync(path.dirname(root)), resolved); fs.rmSync(resolved, { recursive: true, force: true }); });
   const meter = value => Array.from(value).length;
-  const store = new MemoryStore({ projectRoot: root, fs, clock: () => '2026-10-26T10:00:00+08:00', countTokens: meter, resolveSource: source => source.conversationId === 'C-fixture' ? { verified: true, eventId: source.eventId, localDate: source.localDate, originalTurnId: 'turn-1', complete: true } : false, ...options });
+  const store = new MemoryStore({ projectRoot: root, fs, clock: () => '2026-10-26T10:00:00+08:00', countTokens: meter, resolveSource: source => source.conversationId === 'C-fixture' ? { verified: true, eventId: 'event-turn-1', localDate: '2026-10-26', originalTurnId: 'turn-1', complete: true, at: '2026-10-26T10:00:00+08:00' } : false, ...options });
   return { store, root, sandbox, meter };
 }
 function init(store) { return store.initialize({ pet_name: '小龙娘', user_nickname: '星河 中文' }); }
@@ -273,11 +273,213 @@ test('checkpoint source resolution and operation watermarks prevent fabricated e
 });
 
 test('supported impressions need three distinct events across two dates, never repeated summary evidence', t => {
-  const { store } = fixture(t); init(store);
-  const patch = sources => ({ module: 'userView', action: 'upsert', originalTurnId: 'turn-1', payload: { entry: { id: 'V-supported', kind: 'impression', content: '讨论选择时看重依据，其他情境未知。', certainty: 'supported', sources } } });
+  const resolveSource = value => {
+    const number = Number(value.messageId.slice(1));
+    const day = number === 1 ? '2026-10-25' : '2026-10-26';
+    return { verified: true, type: 'chat', eventId: `event-${number}`, originalTurnId: `turn-${number}`, complete: true, localDate: day, at: `${day}T10:00:00+08:00` };
+  };
+  const { store } = fixture(t, { resolveSource }); init(store);
+  const patch = sources => ({ module: 'userView', action: 'upsert', originalTurnId: automaticGrowthTrigger(sources.map(resolveSource)), payload: { entry: { id: 'V-supported', kind: 'impression', content: '讨论选择时看重依据，其他情境未知。', certainty: 'supported', sources } } });
   assert.throws(() => checkpoint(store, [patch([source(1), source(1), source(2)])]), { code: 'MEMORY_EVIDENCE' });
-  assert.throws(() => checkpoint(store, [patch([source(1), source(2), source(3)])]), { code: 'MEMORY_EVIDENCE' });
-  assert.equal(checkpoint(store, [patch([source(1), source(2), source(3, '2026-10-25')])]).saved, true);
+  assert.throws(() => checkpoint(store, [patch([source(2), source(3), source(4)])]), { code: 'MEMORY_EVIDENCE' });
+  assert.equal(checkpoint(store, [patch([source(1), source(2), source(3)])]).saved, true);
+  const evidence = store.getModule('userView').entries[0].sources;
+  assert.equal(new Set(evidence.map(item => item.originalTurnId)).size, 3);
+  assert.equal(hasSupportedEvidence(evidence), true);
+  assert.equal(store.automaticGrowthUsage('turn-3'), 1);
+});
+
+test('supported facts retain verified single-event evidence without the personality formation threshold', t => {
+  const { store } = fixture(t); init(store);
+  assert.equal(checkpoint(store, [{ module: 'facts', action: 'upsert', payload: { entry: { id: 'F-supported', kind: 'fact', content: '有来源的具体事项。', certainty: 'supported', sources: [source()] } } }]).saved, true);
+  assert.equal(store.getModule('facts').entries[0].certainty, 'supported');
+  assert.equal(store.automaticGrowthUsage('turn-1'), 0);
+});
+
+test('archived evidence orders numeric messages without timestamps and never treats content slices as later events', () => {
+  const archived = (messageId, extra = {}) => ({ type: 'chat', conversationId: 'C-fixture', messageId, ...extra });
+  assert.equal(compareArchivedEvidence([archived('M10')], [archived('M09')]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M09')], [archived('M10')]), 'older');
+  assert.equal(compareArchivedEvidence([archived('M1000000000000000000001')], [archived('M999999999999999999999')]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M11'), archived('M20')], [archived('M01'), archived('M10')]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M02'), archived('M11')], [archived('M01'), archived('M10')]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M01'), archived('M11')], [archived('M01'), archived('M10')]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M01'), archived('M09')], [archived('M01'), archived('M10')]), 'older');
+  assert.equal(compareArchivedEvidence([archived('M01'), archived('M10')], [archived('M09'), archived('M10')]), 'unknown');
+  assert.equal(compareArchivedEvidence([archived('M10', { part: 'P02' })], [archived('M10', { part: 'P01' })]), 'unknown');
+  assert.equal(compareArchivedEvidence([archived('M10', { part: 'P02' })], [archived('M10')]), 'unknown');
+  assert.equal(compareArchivedEvidence([archived('M10'), archived('M09'), archived('M10')], [archived('M09'), archived('M10')]), 'same');
+  assert.equal(compareArchivedEvidence([archived('M10', { at: '2026-10-25T10:00:00Z' })], [archived('M09', { at: '2026-10-26T10:00:00Z' })]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M10', { conversationId: 'C-other' })], [archived('M09')]), 'unknown');
+  assert.equal(compareArchivedEvidence([archived('M01', { conversationId: 'C-other', at: '2026-10-26T10:00:00Z' })], [archived('M09', { at: '2026-10-25T10:00:00Z' })]), 'newer');
+  assert.equal(compareArchivedEvidence([archived('M01', { conversationId: 'C-other', at: '2026-10-24T10:00:00Z' })], [archived('M09', { at: '2026-10-25T10:00:00Z' })]), 'older');
+  assert.equal(compareArchivedEvidence([archived('M01', { conversationId: 'C-other', at: '2026-10-26T10:00:00Z' })], [archived('M09')]), 'unknown');
+  assert.equal(compareArchivedEvidence([archived('M10')], [{ type: 'operation', operationId: 'OP-save', at: '2026-10-25T10:00:00Z' }]), 'unknown');
+});
+
+test('newer explicit archived facts update earlier chat facts without original timestamps and exact repeats are idempotent', t => {
+  let now = '2026-10-30T10:00:00Z';
+  const { store } = fixture(t, { clock: () => now, resolveSource: value => ({ verified: true, originalTurnId: `turn-${value.messageId}`, eventId: `event-${value.messageId}`, complete: true }) }); init(store);
+  const patch = (messageId, content, extra = {}) => ({ module: 'facts', action: 'upsert', automatic: true, payload: { entry: { id: 'F-progress', kind: 'plan', certainty: 'explicit', content, event_status: 'in_progress', sources: [{ type: 'chat', conversationId: 'C-fixture', messageId }], ...extra } } });
+  checkpoint(store, [patch('M09', '事项处于初期。')], 'CP-fact-first');
+  assert.equal(store.getModule('facts').entries[0].sources[0].at, undefined);
+  now = '2026-10-31T10:00:00Z';
+  checkpoint(store, [patch('M10', '事项进入后续阶段。')], 'CP-fact-later');
+  const after = store.getModule('facts');
+  assert.equal(after.entries.length, 1);
+  assert.equal(after.entries[0].rev, 2);
+  assert.equal(after.entries[0].content, '事项进入后续阶段。');
+  assert.equal(after.entries[0].sources[0].messageId, 'M10');
+  now = '2026-11-01T10:00:00Z';
+  checkpoint(store, [patch('M10', '事项进入后续阶段。')], 'CP-fact-repeat');
+  assert.deepEqual(store.getModule('facts').entries, after.entries);
+  assert.deepEqual(store.getModule('facts').exclusions, after.exclusions);
+  assert.throws(() => checkpoint(store, [patch('M10', '同一来源下不同结论不能覆盖。')], 'CP-fact-same-conflict'), { code: 'MEMORY_STALE' });
+  assert.throws(() => checkpoint(store, [patch('M08', '更早内容不能覆盖。')], 'CP-fact-older'), { code: 'MEMORY_STALE' });
+  assert.throws(() => checkpoint(store, [patch('M11', '推断不能覆盖明确事实。', { certainty: 'tentative' })], 'CP-fact-inference'), { code: 'MEMORY_STALE' });
+  assert.deepEqual(store.getModule('facts').entries, after.entries);
+  checkpoint(store, [patch('M11', '事项继续推进。')], 'CP-fact-third');
+  assert.equal(store.getModule('facts').entries[0].rev, 3);
+  assert.equal(store.getModule('facts').exclusions.every(value => value.scope === 'revision'), true);
+});
+
+test('legacy revision exclusions need an exact checkpoint receipt and a surviving later entry revision', t => {
+  const { createHash } = require('node:crypto');
+  const operationId = 'legacy-checkpoint', key = createHash('sha256').update(operationId).digest('hex');
+  const exclusion = { ref: 'F-item@1', entryId: 'F-item', scope: 'source', operationId, sourceRefs: ['C-fixture/M09'] };
+  const entry = { id: 'F-item', rev: 2, status: 'active' };
+  const receipt = { id: operationId, result: { saved: true, taskId: operationId, versions: { facts: 3 } } };
+  const context = { module: 'facts', entry, operations: { [key]: receipt } };
+  assert.equal(isRevisionExclusion(exclusion, context), true);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, operations: {} }), false);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, operations: { [key]: { ...receipt, id: 'different-operation' } } }), false);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, operations: { [key]: { ...receipt, result: { saved: true, module: 'facts', version: 3, operationId } } } }), false);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, operations: { [key]: { ...receipt, result: { ...receipt.result, versions: { facts: 0 } } } } }), false);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, entry: { ...entry, rev: 1 } }), false);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, entry: { ...entry, status: 'withdrawn' } }), false);
+  assert.equal(isRevisionExclusion(exclusion, { ...context, entry: { ...entry, status: 'needs_review' } }), false);
+  assert.equal(isRevisionExclusion({ ...exclusion, scope: 'revision' }, { module: 'facts' }), true);
+  assert.equal(isRevisionExclusion({ ...exclusion, scope: 'revision' }, { module: 'persona' }), false);
+
+  const { store, root } = fixture(t, { resolveSource: value => ({ verified: true, originalTurnId: `turn-${value.messageId}`, complete: true }) }); init(store);
+  const patch = (messageId, content) => ({ module: 'facts', action: 'upsert', automatic: true, payload: { entry: { id: 'F-legacy', kind: 'fact', certainty: 'explicit', content, sources: [{ type: 'chat', conversationId: 'C-fixture', messageId }] } } });
+  checkpoint(store, [patch('M09', '初期记录。')], 'CP-legacy-first');
+  const invalidate = store._invalidate;
+  store._invalidate = function(snapshot, oldRef, operation) { invalidate.call(this, snapshot, oldRef, operation, 'source'); delete snapshot.exclusions.at(-1).sourceProtection; };
+  checkpoint(store, [patch('M10', '旧版普通修订。')], 'CP-legacy-second');
+  store._invalidate = invalidate;
+  const before = fs.readFileSync(path.join(root, 'memory', 'head.jsonl'));
+  assert.equal(store.getModule('facts').exclusions[0].scope, 'source');
+  assert.equal(store.checkpointExclusions('facts')[0].scope, 'revision');
+  assert.deepEqual(fs.readFileSync(path.join(root, 'memory', 'head.jsonl')), before);
+  checkpoint(store, [patch('M11', '真实后续记录。')], 'CP-legacy-third');
+  assert.equal(store.getModule('facts').entries[0].rev, 3);
+  save(store, 'facts', { id: 'F-legacy', kind: 'fact', content: '管理界面更正。' }, 'OP-legacy-correct', 'correct');
+  const last = store.checkpointExclusions('facts').at(-1);
+  assert.equal(last.scope, 'source');
+  assert.throws(() => checkpoint(store, [patch('M12', '不能自动覆盖管理更正。')], 'CP-legacy-managed'), { code: 'MEMORY_STALE' });
+});
+
+test('ordinary chat revisions remain current evidence and explicit restore retains content while management exclusions persist', t => {
+  const { store } = fixture(t, { resolveSource: value => ({ verified: true, originalTurnId: `turn-${value.messageId}`, complete: true }) }); init(store);
+  const patch = (messageId, content) => ({ module: 'facts', action: 'upsert', automatic: true, payload: { entry: { id: 'F-restore', kind: 'fact', certainty: 'explicit', content, sources: [{ type: 'chat', conversationId: 'C-fixture', messageId }] } } });
+  checkpoint(store, [patch('M09', '较早内容。')], 'CP-restore-first');
+  const earlierVersion = store.getModule('facts').version;
+  checkpoint(store, [patch('M10', '当前内容。')], 'CP-restore-second');
+  assert.equal(store.filterEvidence('F-restore@1').allowed, false);
+  assert.equal(store.filterEvidence('F-restore@2').allowed, true);
+  assert.equal(store.maintenanceDependency('F-restore@2').effective, true);
+  store.restore({ module: 'facts', revision: earlierVersion, operationId: 'OP-restore-chat-content', baseVersion: store.getModule('facts').version });
+  const restored = store.getModule('facts').entries[0];
+  assert.equal(restored.content, '较早内容。');
+  assert.equal(restored.rev, 3);
+  assert.equal(restored.sources[0].type, 'operation');
+  assert.equal(store.filterEvidence('F-restore@3').allowed, true);
+  store.save({ operationId: 'OP-withdraw-restored', module: 'facts', baseVersion: store.getModule('facts').version, action: 'withdraw', payload: { id: 'F-restore' } });
+  store.restore({ module: 'facts', revision: earlierVersion, operationId: 'OP-restore-after-withdraw', baseVersion: store.getModule('facts').version });
+  assert.equal(store.getModule('facts').entries.length, 0);
+});
+
+test('an archived withdrawal or inactive initial fact cannot be revived by a later automatic explicit proposal', t => {
+  const { store } = fixture(t, { resolveSource: value => ({ verified: true, originalTurnId: `turn-${value.messageId}`, complete: true }) }); init(store);
+  const patch = (id, messageId, status, automatic) => ({ module: 'facts', action: 'upsert', automatic, payload: { entry: { id, kind: 'fact', certainty: 'explicit', content: '有来源且保留当前状态。', status, sources: [{ type: 'chat', conversationId: 'C-fixture', messageId }] } } });
+  for (const [index, status] of ['withdrawn', 'suspended', 'corrected', 'superseded', 'needs_review', 'conflict'].entries()) {
+    const id = `F-inactive-${index}`;
+    checkpoint(store, [patch(id, 'M09', 'active', false)], `CP-inactive-${index}-first`);
+    checkpoint(store, [patch(id, 'M10', status, false)], `CP-inactive-${index}-withdraw`);
+    assert.equal(store.getModule('facts').exclusions.find(value => value.entryId === id).scope, 'source');
+    assert.throws(() => checkpoint(store, [patch(id, 'M11', 'active', true)], `CP-inactive-${index}-revive`), { code: 'MEMORY_EXCLUDED' });
+    assert.equal(store.getModule('facts').entries.find(value => value.id === id).status, status);
+  }
+  checkpoint(store, [patch('F-initial-withdrawn', 'M09', 'withdrawn', false)], 'CP-initial-withdrawn');
+  assert.throws(() => checkpoint(store, [patch('F-initial-withdrawn', 'M10', 'active', true)], 'CP-initial-withdrawn-revive'), { code: 'MEMORY_EXCLUDED' });
+});
+
+test('explicit fact updates keep management, cross-conversation, event-time and exclusion protections', t => {
+  const { store } = fixture(t, { resolveSource: value => ({ verified: true, originalTurnId: `turn-${value.messageId}`, eventId: `event-${value.messageId}`, complete: true, ...(value.conversationId === 'C-future' ? { at: '2026-11-02T10:00:00Z' } : {}) }) }); init(store);
+  const patch = (id, messageId, extra = {}, conversationId = 'C-fixture') => ({ module: 'facts', action: 'upsert', automatic: true, payload: { entry: { id, kind: 'fact', certainty: 'explicit', content: '来源明确的事项。', sources: [{ type: 'chat', conversationId, messageId }], ...extra } } });
+  save(store, 'facts', { id: 'F-managed', kind: 'fact', content: '管理界面明确保存。' }, 'OP-managed');
+  assert.throws(() => checkpoint(store, [patch('F-managed', 'M10', {}, 'C-future')], 'CP-protected-management'), { code: 'MEMORY_STALE' });
+  checkpoint(store, [patch('F-chat', 'M09', { event_time: '2026-10-30T10:00:00Z' })], 'CP-chat-first');
+  assert.throws(() => checkpoint(store, [patch('F-chat', 'M10', { event_time: '2026-10-31T10:00:00Z' }, 'C-other')], 'CP-cross-unknown'), { code: 'MEMORY_STALE' });
+  assert.throws(() => checkpoint(store, [patch('F-chat', 'M10', { event_time: '2026-10-29T10:00:00Z' })], 'CP-event-regression'), { code: 'MEMORY_TEMPORAL_CONFLICT' });
+  checkpoint(store, [patch('F-excluded', 'M09')], 'CP-excluded-first');
+  store.save({ operationId: 'OP-withdraw-chat', module: 'facts', baseVersion: store.getModule('facts').version, action: 'withdraw', payload: { id: 'F-excluded' } });
+  assert.throws(() => checkpoint(store, [patch('F-excluded', 'M10', {}, 'C-future')], 'CP-excluded-newer'), { code: 'MEMORY_EXCLUDED' });
+  assert.equal(store.getModule('facts').entries.find(value => value.id === 'F-managed').content, '管理界面明确保存。');
+  assert.equal(store.getModule('facts').entries.find(value => value.id === 'F-chat').sources[0].messageId, 'M09');
+});
+
+test('management and checkpoint cannot replace one entry under another final entry ID', t => {
+  const { store, root } = fixture(t); init(store);
+  save(store, 'facts', { id: 'F-first', kind: 'fact', content: '保留第一项。' }, 'OP-first');
+  save(store, 'facts', { id: 'F-second', kind: 'fact', content: '保留第二项。' }, 'OP-second');
+  const before = fs.readFileSync(path.join(root, 'memory', 'head.jsonl'));
+  const entries = store.getModule('facts').entries;
+  for (const action of ['upsert', 'correct']) {
+    const payload = { id: 'F-first', entry: { id: 'F-second', kind: 'fact', content: '不得使第一项消失或第二项重复。', sources: [source()] } };
+    assert.throws(() => store.save({ operationId: `OP-mismatch-${action}`, module: 'facts', baseVersion: store.getModule('facts').version, action, payload }), { code: 'MEMORY_INPUT' });
+    assert.throws(() => checkpoint(store, [{ module: 'facts', action, automatic: false, payload }], `CP-mismatch-${action}`), { code: 'MEMORY_INPUT' });
+    assert.deepEqual(fs.readFileSync(path.join(root, 'memory', 'head.jsonl')), before);
+    assert.deepEqual(store.getModule('facts').entries, entries);
+    assert.equal(store.operationReceipt(`OP-mismatch-${action}`), null);
+    assert.equal(store.operationReceipt(`CP-mismatch-${action}`), null);
+  }
+});
+
+test('automatic growth uses the same verified latest trigger regardless of ref order or proposed trigger', t => {
+  const archive = new Map([
+    ['M000001', { type: 'chat', verified: true, complete: true, originalTurnId: 'turn-z-old', eventId: 'event-1', localDate: '2026-10-25', at: '2026-10-25T10:00:00+08:00' }],
+    ['M000002', { type: 'chat', verified: true, complete: true, originalTurnId: 'turn-a-new', eventId: 'event-2', localDate: '2026-10-26', at: '2026-10-26T09:00:00+08:00' }],
+  ]);
+  const { store } = fixture(t, { resolveSource: value => archive.get(value.messageId) }); init(store);
+  const patch = (index, refs = [source(1), source(2)], turn = 'turn-a-new') => ({ module: index % 2 ? 'persona' : 'userView', action: 'upsert', originalTurnId: turn, payload: { entry: { id: `${index % 2 ? 'P' : 'V'}-trigger-${index}`, kind: index % 2 ? 'growth' : 'impression', content: `观察${index}`, sources: refs } } });
+  assert.throws(() => checkpoint(store, [patch(0, undefined, 'turn-z-old')], 'CP-old-trigger'), { code: 'MEMORY_EVIDENCE' });
+  assert.throws(() => checkpoint(store, [patch(0, undefined, 'turn-fabricated')], 'CP-unrelated-trigger'), { code: 'MEMORY_EVIDENCE' });
+  checkpoint(store, [patch(0), patch(1, [source(2), source(1)]), patch(2)], 'CP-trigger-three');
+  assert.equal(store.automaticGrowthUsage('turn-a-new'), 3);
+  assert.equal(store.automaticGrowthUsage('turn-z-old'), 0);
+  assert.throws(() => checkpoint(store, [patch(3, [source(2), source(1)])], 'CP-trigger-four'), { code: 'MEMORY_GROWTH_BUDGET' });
+  assert.equal(store.operationReceipt('CP-trigger-four'), null);
+});
+
+test('growth trigger rejects incomplete or missing turn evidence and has stable equal-time ordering', t => {
+  const first = { type: 'chat', complete: true, originalTurnId: 'turn-a', at: '2026-10-26T10:00:00+08:00' };
+  const second = { ...first, originalTurnId: 'turn-b' };
+  assert.equal(automaticGrowthTrigger([first, second]), 'turn-b');
+  assert.equal(automaticGrowthTrigger([second, first]), 'turn-b');
+  assert.equal(automaticGrowthTrigger([{ ...first, at: undefined }, { ...second, at: undefined }]), 'turn-b');
+  assert.throws(() => automaticGrowthTrigger([{ ...first, complete: false }]), { code: 'MEMORY_EVIDENCE' });
+  assert.throws(() => automaticGrowthTrigger([{ ...first, originalTurnId: undefined }]), { code: 'MEMORY_EVIDENCE' });
+  const { store } = fixture(t, { resolveSource: () => ({ verified: true, eventId: 'event-interrupted', originalTurnId: 'turn-interrupted', complete: false, localDate: '2026-10-26' }) }); init(store);
+  assert.throws(() => checkpoint(store, [{ module: 'userView', action: 'upsert', originalTurnId: 'turn-interrupted', payload: { entry: { kind: 'impression', content: '不完整互动不能自动形成看法。', sources: [source()] } } }]), { code: 'MEMORY_EVIDENCE' });
+  assert.equal(store.getModule('userView').entries.length, 0);
+  assert.equal(store.automaticGrowthUsage('turn-interrupted'), 0);
+});
+
+test('multiple source messages from one turn cannot manufacture three independent supported interactions', t => {
+  const { store } = fixture(t, { resolveSource: value => ({ verified: true, originalTurnId: 'turn-one', complete: true, eventId: `event-${value.messageId}`, localDate: value.messageId === 'M000001' ? '2026-10-25' : '2026-10-26' }) }); init(store);
+  assert.throws(() => checkpoint(store, [{ module: 'userView', action: 'upsert', originalTurnId: 'turn-one', payload: { entry: { kind: 'impression', content: '同一轮的分段并非独立互动。', certainty: 'supported', sources: [source(1), source(2), source(3)] } } }]), { code: 'MEMORY_EVIDENCE' });
 });
 
 test('persona/user-view share three automatic changes per original turn; explicit facts are not cut to three', t => {

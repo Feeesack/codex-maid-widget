@@ -288,3 +288,14 @@ test('hide failures never escape the monitor and are marked for a subsequent ret
   assert.equal(h.controller.getState().visible, false);
   h.controller.update(sample()); assert.equal(h.controller.getState().reason, 'contained'); assert.equal(h.visible, true);
 });
+
+test('same native handle with a new process gets a fresh owner barrier', () => {
+  const pids = [];
+  const h = harness({ onHostChanged: host => { pids.push(host?.pid); return true; } });
+  h.controller.setEnabled(true);
+  for (const pid of [10, 10, 11, 11, null, 12]) h.controller.update(sample({ host: { ...sample().host, pid } }));
+  assert.deepEqual(pids, [10, 11, null, 12]);
+  assert.equal(h.controller.ownerGeneration, 4);
+  assert.equal(h.visible, true);
+  assert.equal(h.calls.filter(x => x.kind === 'hide').length, 4);
+});
