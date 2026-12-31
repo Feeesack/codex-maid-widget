@@ -27,7 +27,7 @@ function fixture() {
     process: { platform: 'win32', env: { CODEX_HOME: path.join(profile, 'codex') } },
     setTimeout, clearTimeout, setInterval, clearInterval,
   });
-  vm.runInContext(script.slice(first, last) + '\nthis.api = { legacyVersion, harness };', context);
+  vm.runInContext(script.slice(first, last) + '\nthis.api = { legacyVersion, harness, checkPlacement };', context);
   const display = { workArea: { x: -200, y: 0, width: 2400, height: 1600 } };
   const position = { x: 800, y: 600 };
   function window() {
@@ -44,6 +44,23 @@ function fixture() {
   }
   return { ...context.api, dataDir, display, position, window, writes, file };
 }
+
+test('125% native rounding keeps docked edges inside the work area and free drags at the requested origin', () => {
+  const { checkPlacement } = fixture();
+  const area = { x: 0, y: 0, width: 1536, height: 826 };
+  const target = { x: 1399, y: 653 };
+  const actual = { x: 1398, y: 651, width: 138, height: 174 };
+  checkPlacement('bottom-right', actual, target, area);
+  for (const change of [{ x: 1396 }, { x: 1399 }, { y: 650 }, { y: 653 }, { height: 173 }]) {
+    assert.throws(() => checkPlacement('bottom-right', { ...actual, ...change }, target, area), /Edge snap/);
+  }
+  const left = { ...area, x: -1536 };
+  checkPlacement('bottom-left', { ...actual, x: -1536 }, { x: -1536, y: 653 }, left);
+  for (const x of [-1537, -1534]) {
+    assert.throws(() => checkPlacement('bottom-left', { ...actual, x }, { x: -1536, y: 653 }, left), /Edge snap/);
+  }
+  assert.throws(() => checkPlacement('top-right', actual, target, area), /Free position/);
+});
 
 test('derived legacy handlers reproduce position-only feedback while current handlers retain preferred size', () => {
   const f = fixture();

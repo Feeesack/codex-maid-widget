@@ -95,6 +95,19 @@ module.exports = {
   return { cursor(point) { cursor = point; }, emit(name) { events.emit(name, event); }, settings: context.module.exports.settings,
     pose: context.module.exports.pose, dock: context.module.exports.dock, hold: context.module.exports.hold };
 }
+function checkPlacement(name, bounds, expected, area) {
+  // A Windows enclosing rectangle can grow by a DIP, so the desktop
+  // clamp moves its origin inward. Measure the edges actually docked.
+  // Top probes don't dock and must still track the requested origin.
+  if (!name.startsWith('bottom-')) {
+    assert.ok(Math.abs(bounds.x - expected.x) <= 1 && Math.abs(bounds.y - expected.y) <= 1, 'Free position drift');
+    return;
+  }
+  const insetX = name === 'bottom-left' ? bounds.x - area.x : area.x + area.width - bounds.x - bounds.width;
+  const insetY = area.y + area.height - bounds.y - bounds.height;
+  assert.ok(insetX >= 0 && insetX <= 1 && insetY >= 0 && insetY <= 1,
+    'Edge snap position drift: ' + JSON.stringify({ name, bounds, area, insetX, insetY }));
+}
 async function checkCase(variant, source, file, scale, display) {
   const preferred = settingsModule.widgetDimensions(scale);
   const area = display.workArea;
@@ -159,7 +172,7 @@ async function checkCase(variant, source, file, scale, display) {
       const bounds = sample('snap-' + name, config.moves);
       const expected = settingsModule.snapBounds({ x, y, ...preferred }, area);
       if (variant === 'fixed') {
-        assert.ok(Math.abs(bounds.x - expected.x) <= 1 && Math.abs(bounds.y - expected.y) <= 1, 'Edge snap position drift');
+        checkPlacement(name, bounds, expected, area);
         const saved = api.settings();
         assert.equal(saved.position.x, expected.x); assert.equal(saved.position.y, expected.y); assert.equal(saved.mirror, expected.mirror);
       }
