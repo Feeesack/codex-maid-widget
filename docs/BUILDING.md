@@ -62,6 +62,8 @@ npm run build:mac
 
 Install dependencies on the target Mac architecture. The build checks ONNX CPU and Sharp resources for the requested target and fails if they are missing, instead of silently packaging another platform's native modules. Universal builds require both arm64 and x64 native dependency resources; single-architecture dependency installation alone does not prove universal readiness. Native Mac build and manual experience must be checked on macOS separately from Windows source tests.
 
+The Mac lockfile pins the native ONNX Runtime to 1.23.2 because it provides both Intel and Apple Silicon CPU libraries. Windows and Ubuntu keep 1.30.0. The installed-package checks run a local embedding on both Mac architectures.
+
 For a universal release build, run these commands from `macos/` after the checks above. The preparation step verifies the locked Sharp and libvips packages for both CPU architectures.
 
 ```sh

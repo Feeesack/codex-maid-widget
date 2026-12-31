@@ -16,7 +16,7 @@ permissions:
   actions: read
 jobs:
   validate:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     defaults:
       run:
@@ -58,7 +58,7 @@ jobs:
           path: ${{ runner.temp }}/maid-smoke
   build:
     if: ${{ !inputs.validate_only }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     defaults:
       run:
@@ -96,9 +96,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -142,6 +142,42 @@ jobs:
           test -x '/Applications/Codex-Maid-Widget-连接 Codex.command'
           test -x '/Applications/Codex-Maid-Widget-断开 Codex.command'
           ELECTRON_RUN_AS_NODE=1 "$runtime" '/Applications/Codex-Maid-Widget.app/Contents/Resources/integration/connect.cjs'
+      - name: Load the installed native libraries and encode a synthetic phrase offline
+        run: |
+          HOME="$(mktemp -d "$RUNNER_TEMP/maid-model.XXXXXXXX")"
+          export HOME
+          export CODEX_HOME="$HOME/模拟 Codex" CODEX_MAID_HOME="$HOME/挂件 数据"
+          mkdir -p "$CODEX_HOME" "$CODEX_MAID_HOME"
+          runtime='/Applications/Codex-Maid-Widget.app/Contents/MacOS/Codex-Maid-Widget'
+          cd "$HOME"
+          ELECTRON_RUN_AS_NODE=1 "$runtime" - <<'NODE'
+          const assert = require('node:assert/strict');
+          const path = require('node:path');
+          const { createRequire } = require('node:module');
+          const root = path.resolve(path.dirname(process.execPath), '../Resources');
+          const load = createRequire(path.join(root, 'app.asar', 'src', 'entry.cjs'));
+          const bundled = createRequire(path.join(root, 'loader.cjs'));
+          const transformers = bundled.resolve('@huggingface/transformers');
+          const dependency = createRequire(transformers);
+          for (const file of [transformers, dependency.resolve('sharp'), dependency.resolve('onnxruntime-node')]) {
+            assert(file.startsWith(path.join(root, 'node_modules') + path.sep));
+          }
+          const { SemanticEncoder, manifest } = load('./chat-semantic.cjs');
+          assert.equal(typeof dependency('sharp'), 'function');
+          const model = new SemanticEncoder({resourceRoot: path.join(root, 'chat-semantic')});
+          async function verify() {
+            try {
+              assert.equal(await model.warm(), true, model.reason);
+              const [vector] = await model.encode(['Synthetic offline search check']);
+              assert.equal(vector.length, manifest.dimensions);
+              assert.ok(Math.abs(Math.hypot(...vector) - 1) < 0.001);
+              console.log('Offline CPU inference passed', process.arch, vector.length);
+            } finally {
+              await model.close();
+            }
+          }
+          verify().catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
       - name: Run platform tests and native checks on each real architecture
         run: |
           mkdir -p resources

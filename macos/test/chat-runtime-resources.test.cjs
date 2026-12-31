@@ -34,6 +34,36 @@ test('a stale ABI directory cannot satisfy the installed ONNX package declaratio
   assert.throws(()=>validateNativeTargets(deps,'win32','x64'),/valid N-API binding versions/);
  }
 });
+test('the locked Mac runtime contains real CPU bindings and libraries for both architectures', () => {
+  const root = path.resolve(__dirname, '..');
+  const { machOArchitectures } = require('../scripts/verify-package.cjs');
+  const { onnxRuntimeVersion } = require('../src/chat-semantic-manifest.cjs');
+  const lock = require('../package-lock.json').packages;
+  const ort = productionClosure(root).filter(entry => entry.manifest.name === 'onnxruntime-node');
+  assert.equal(ort.length, 1);
+  const { source, relative, manifest } = ort[0];
+  assert.equal(manifest.version, onnxRuntimeVersion);
+  assert.equal(lock['node_modules/' + relative.split(path.sep).join('/')].version, onnxRuntimeVersion);
+  for (const arch of ['arm64', 'x64']) {
+    for (const name of ['sharp', 'sharp-libvips']) {
+      const entry = lock['node_modules/@img/' + name + '-darwin-' + arch];
+      assert.ok(entry?.optional && entry.cpu.includes(arch) && entry.os.includes('darwin') && entry.integrity);
+    }
+    const directory = manifest.binary.napi_versions
+      .map(version => path.join(source, 'bin', 'napi-v' + version, 'darwin', arch))
+      .find(dir => fs.existsSync(path.join(dir, 'onnxruntime_binding.node')));
+    assert.ok(directory, 'Missing ONNX CPU binding for darwin/' + arch);
+    for (const name of ['onnxruntime_binding.node', 'libonnxruntime.' + manifest.version + '.dylib']) {
+      const file = path.join(directory, name);
+      assert.ok(fs.lstatSync(file).isFile());
+      const fd = fs.openSync(file, 'r'), header = Buffer.alloc(1024);
+      try {
+        const length = fs.readSync(fd, header, 0, header.length, 0);
+        assert.ok(machOArchitectures(header.subarray(0, length)).includes(arch), name + ' for ' + arch);
+      } finally { fs.closeSync(fd); }
+    }
+  }
+});
 test('universal native validation requires both ONNX and Sharp target architectures',t=>{
  const{root,write}=fixture(t),source=path.join(root,'node_modules/onnxruntime-node');
  write('node_modules/onnxruntime-node/bin/napi-v6/darwin/arm64/onnxruntime_binding.node','arm binding');

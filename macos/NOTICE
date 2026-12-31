@@ -92,8 +92,12 @@ covered by this project's artwork license. Inference runs locally; model
 preparation is an explicit build step using pinned revisions and checksums.
 
 The production runtime includes @huggingface/transformers 4.3.2 (Apache-2.0),
-onnxruntime-node and onnxruntime-common 1.30.0 (MIT), and Sharp 0.35.5
+onnxruntime-node and its onnxruntime-common 1.23.2 (MIT), and Sharp 0.35.5
 (Apache-2.0), with their dependency-specific licenses and third-party notices.
+The Mac package uses ONNX Runtime 1.23.2 for both Apple Silicon and Intel.
+Its upstream license and third-party notices are included in
+licenses/onnxruntime-MIT.txt and licenses/onnxruntime-ThirdPartyNotices.txt
+from https://github.com/microsoft/onnxruntime/tree/v1.23.2 .
 Retain the original LICENSE and NOTICE files within distributed dependency
 packages; these notices do not relicense those dependencies as project code.
 
