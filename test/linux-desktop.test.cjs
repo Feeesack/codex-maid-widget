@@ -7,7 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { prepareLinux, standalone, linuxSurface } = require('../src/linux-desktop.cjs');
 const { findCodexCandidate, resolveCodexExecutable } = require('../src/codex-cli.cjs');
-const { control, desktopId } = require('../distribution/linux/build.cjs');
+const { control, desktopId, normalizeAppPermissions } = require('../distribution/linux/build.cjs');
 
 test('Ubuntu offers manual selection only and never turns a stale saved ID into an automatic selection', () => {
   const text = fs.readFileSync(path.join(__dirname, '../src/widget.js'), 'utf8');
@@ -252,6 +252,37 @@ test('Linux index can replace a failed child and close cleanly even when the mod
     assert.deepEqual(await exited, [0]);
     assert.equal(history.worker, null);
   });
+
+test('Ubuntu packaging fixes writable Electron payloads and rejects links before changing their targets', () => {
+  const base = path.resolve('临时 目录', 'Ubuntu app');
+  const entries = new Map([
+    [base, { dir: ['locales', 'chrome-sandbox', 'libffmpeg.so'], mode: 0o700 }],
+    [path.join(base, 'locales'), { dir: ['中文.pak'], mode: 0o777 }],
+    [path.join(base, 'locales', '中文.pak'), { mode: 0o666 }],
+    [path.join(base, 'chrome-sandbox'), { mode: 0o4755 }],
+    [path.join(base, 'libffmpeg.so'), { mode: 0o777 }],
+  ]);
+  const modes = new Map();
+  const fileSystem = {
+    lstatSync(target) {
+      const item = entries.get(target);
+      return { mode: item.mode, nlink: item.nlink ?? 1,
+        isDirectory: () => !!item.dir, isFile: () => !item.dir && !item.link };
+    },
+    readdirSync: target => entries.get(target).dir,
+    chmodSync: (target, mode) => modes.set(target, mode),
+  };
+  normalizeAppPermissions(base, fileSystem);
+  assert.equal(modes.size, entries.size);
+  for (const target of entries.keys()) assert.equal(modes.get(target), target.endsWith('.pak') ? 0o644 : 0o755);
+  const link = path.join(base, 'locales', 'link');
+  entries.get(path.dirname(link)).dir.push('link');
+  for (const item of [{ link: true }, { nlink: 2, mode: 0o666 }]) {
+    entries.set(link, item);
+    assert.throws(() => normalizeAppPermissions(base, fileSystem), /link or special file/);
+    assert.equal(modes.has(link), false);
+  }
+});
 
 test('Ubuntu candidate matches desktop launcher, prerequisite versions and native sandbox profile', () => {
   const directory = path.resolve(__dirname, '../distribution/linux');

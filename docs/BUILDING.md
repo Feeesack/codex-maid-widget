@@ -19,7 +19,7 @@ Follow the [Ubuntu preview guide](UBUNTU.md) to build, check and install a local
 
 ## Windows x64
 
-The Windows build compiles `scripts/quota-launcher.cs` with the system Windows PowerShell compiler and places `quota-launcher.exe` next to `app.asar` in the application's resources. Keep it with the same build. The installed application does not invoke a compiler during polling.
+The Windows build compiles `scripts/quota-launcher.cs` with the .NET Framework 4 C# compiler discovered under the Windows system directory and places `quota-launcher.exe` next to `app.asar` in the application's resources. Keep it with the same build. The installed application does not invoke a compiler during polling.
 
 Run in PowerShell from the repository root:
 

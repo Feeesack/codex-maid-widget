@@ -7,6 +7,11 @@ test -x /usr/bin/codex-maid-widget
 test ! -u /opt/codex-maid-widget/chrome-sandbox
 test -s /usr/share/doc/codex-maid-widget/copyright
 test "$(stat -c '%u:%a' /opt/codex-maid-widget)" = 0:755
+unsafe_entry=$(find /opt/codex-maid-widget \( ! -type f ! -type d -o ! -uid 0 -o -perm /6022 \) -print -quit)
+if [ -n "$unsafe_entry" ]; then
+  echo "Unexpected type, owner or permissions in installed application" >&2
+  exit 1
+fi
 desktop-file-validate /usr/share/applications/io.github.feeesack.CodexMaidWidget.desktop
 profile=$(realpath -- "$(mktemp -d --tmpdir codex-maid-linux.XXXXXXXX)")
 test -d "$profile"

@@ -57,6 +57,22 @@ function copyright(app) {
   return content.join('\n') + '\n';
 }
 
+// Electron archives may carry writable runtime libraries and locale files.
+// dpkg sets ownership, but keeps their permission bits from the staging tree.
+function normalizeAppPermissions(target, fileSystem = fs) {
+  const stat = fileSystem.lstatSync(target);
+  if (stat.isDirectory()) {
+    fileSystem.chmodSync(target, 0o755);
+    for (const child of fileSystem.readdirSync(target)) {
+      normalizeAppPermissions(path.join(target, child), fileSystem);
+    }
+  } else if (stat.isFile() && stat.nlink === 1) {
+    fileSystem.chmodSync(target, (stat.mode & 0o111) ? 0o755 : 0o644);
+  } else {
+    throw new Error('Unexpected link or special file in Ubuntu application');
+  }
+}
+
 async function buildDeb() {
   if (process.platform !== 'linux' || process.arch !== 'x64') throw new Error('Use an Ubuntu or Linux x64 build host');
   const version = checkVersions({ root });
@@ -75,12 +91,10 @@ async function buildDeb() {
     const app = path.join(pkg, 'opt', name);
     fs.mkdirSync(path.dirname(app), { recursive: true });
     fs.renameSync(portable, app);
-    // Electron Packager returns a private 0700 staging directory. Once
-    // dpkg assigns root ownership, normal desktop users must traverse it.
-    fs.chmodSync(app, 0o755);
-    fs.chmodSync(path.join(app, name), 0o755);
-    // Use Chromium's namespace sandbox, never a setuid executable.
-    fs.chmodSync(path.join(app, 'chrome-sandbox'), 0o755);
+    normalizeAppPermissions(app);
+    for (const binary of [name, 'chrome-sandbox']) {
+      fs.chmodSync(path.join(app, binary), 0o755);
+    }
     fs.mkdirSync(path.join(pkg, 'usr/bin'), { recursive: true });
     fs.symlinkSync('../../opt/' + name + '/' + name, path.join(pkg, 'usr/bin', name));
     install(path.join(__dirname, desktopId + '.desktop'), 'usr/share/applications/' + desktopId + '.desktop');
@@ -113,4 +127,4 @@ if (require.main === module) {
   process.umask(0o022);
   buildDeb().catch(error => { console.error(error); process.exitCode = 1; });
 }
-module.exports = { buildDeb, control, desktopId };
+module.exports = { buildDeb, control, desktopId, normalizeAppPermissions };
