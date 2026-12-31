@@ -124,7 +124,22 @@ test('quota launchers reclaim early-exit, shutdown and timeout descendants; unre
     env.GIT_FIXTURE = process.env.MAID_QUOTA_TEST_GIT;
   }
   const windows = process.platform === 'win32';
-  const launcher = stageQuotaLauncher({ resources: root, env });
+  // The build host needs the OS toolchain. Only the installed launcher and
+  // simulated CLI should run with an empty tool search path. Keep all profile
+  // and temporary files private to the test, including the compiler's.
+  const compiler = { ...env };
+  if (windows) {
+    for (const key of ['SystemDrive', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+      'CommonProgramFiles', 'CommonProgramFiles(x86)', 'CommonProgramW6432',
+      'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'PATHEXT']) {
+      if (process.env[key]) compiler[key] = process.env[key];
+    }
+    const system = path.dirname(require('../src/windows-system.cjs').powershellExecutable(env));
+    compiler.PSModulePath = path.join(system, 'Modules');
+    compiler.PATH = [system, path.join(env.SystemRoot || env.windir, 'System32')].join(path.delimiter);
+  }
+  const launcher = stageQuotaLauncher({ resources: root, env: compiler });
+  assert.equal(env.PATH, root);
   const shim = path.join(root, '中文 & codex.cmd');
   fs.writeFileSync(env.FIXTURE, fixture);
   fs.writeFileSync(shim, '@echo off\r\n"%NODE_EXE%" "%FIXTURE%" %*\r\n');
