@@ -55,13 +55,18 @@ test('a formally adopted source repair projects current summary evidence while h
   const currentRecent = await f.history.readRecords({ reference: recentRef, intent: 'current' }, f.history.beginTurn()); assert.ok(currentRecent.cards.length, JSON.stringify(currentRecent)); assert.match(currentRecent.cards[0].text, /合成用户不喜欢咖啡/); assert.doesNotMatch(currentRecent.cards[0].text, /合成用户喜欢咖啡/);
   const oldRecent = await f.history.readRecords({ reference: recentRef, intent: 'quote' }, f.history.beginTurn()); assert.equal(oldRecent.cards[0].text, wrong); assert.deepEqual(fs.readFileSync(handoff.journal.file('memory/recent/current.jsonl')), recentBytes);
 });
+function assertSemanticReady(history, step) {
+  const {semantic, semanticReason, pendingVectors, indexedVectors} = history.health();
+  assert.equal(semantic, 'ready', JSON.stringify({step, semanticReason, pendingVectors, indexedVectors}));
+}
 test('continuous checkpoints, actual worker restarts and memory revisions reuse unchanged embeddings', async t => {
   const f = fixture(t, true); let totalNew = 0;
   for (let day = 1; day <= 12; day++) {
     f.archive(day, [`Checkpoint ${day} keeps a different blue notebook in room ${day}.`, `第${day}次记录：合成花园新增第${day}号花盆，尚未开花。`]);
     const result = await f.history.syncIndex({ waitSemantic: true }); totalNew += result.indexed; assert.equal(result.indexed, 2); assert.equal(result.changedFiles, day === 1 ? 4 : 1);
+    assertSemanticReady(f.history, day);
     assert.equal(f.history.health().pendingVectors, 0);
-    if (day % 4 === 0) { await f.history.close(); f.open(); const resumed = await f.history.syncIndex({ waitSemantic: true }); assert.equal(resumed.indexed, 0); assert.equal(f.history.health().encodedTextWindows || 0, 0); }
+    if (day % 4 === 0) { await f.history.close(); f.open(); const resumed = await f.history.syncIndex({ waitSemantic: true }); assertSemanticReady(f.history, day); assert.equal(resumed.indexed, 0); assert.equal(f.history.health().encodedTextWindows || 0, 0); }
   }
   assert.equal(totalNew, 24);
   f.memory.save({ module: 'facts', operationId: 'stable-memory-1', baseVersion: 1, action: 'upsert', payload: { entry: { id: 'F-stable', kind: 'fact', content: 'A sourced stable memory about a green notebook.' } } }); await f.history.syncIndex({ waitSemantic: true });
@@ -73,7 +78,7 @@ test('continuous checkpoints, actual worker restarts and memory revisions reuse 
   assert.equal(f.history._open().prepare('SELECT embedding FROM vectors WHERE ref=?').get('F-stable@1').embedding.length, a.embedding.length);
 });
 test('single-language, small bilingual and unsupported-script corpora fall back to original cosine', async t => {
-  const f = fixture(t, true); f.archive(1, ['English alpha claim.', 'English beta claim.', 'English gamma claim.', 'English delta claim.', '第一条中文事实。', '第二条中文事实。', '第三条中文事实。']); await f.history.syncIndex({ waitSemantic: true }); assert.equal(f.history.health().semanticRanking, 'cosine');
-  f.archive(2, ['第四条中文事实。']); await f.history.syncIndex({ waitSemantic: true }); assert.equal(f.history.health().semanticRanking, 'language-centered-cosine');
-  f.archive(3, ['١٢٣٤٥٦٧٨٩']); await f.history.syncIndex({ waitSemantic: true }); assert.equal(f.history.health().semanticRanking, 'cosine');
+  const f = fixture(t, true); f.archive(1, ['English alpha claim.', 'English beta claim.', 'English gamma claim.', 'English delta claim.', '第一条中文事实。', '第二条中文事实。', '第三条中文事实。']); await f.history.syncIndex({ waitSemantic: true }); assertSemanticReady(f.history, 'ranking'); assert.equal(f.history.health().semanticRanking, 'cosine');
+  f.archive(2, ['第四条中文事实。']); await f.history.syncIndex({ waitSemantic: true }); assertSemanticReady(f.history, 'ranking'); assert.equal(f.history.health().semanticRanking, 'language-centered-cosine');
+  f.archive(3, ['١٢٣٤٥٦٧٨٩']); await f.history.syncIndex({ waitSemantic: true }); assertSemanticReady(f.history, 'ranking'); assert.equal(f.history.health().semanticRanking, 'cosine');
 });

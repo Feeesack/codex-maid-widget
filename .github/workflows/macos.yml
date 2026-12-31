@@ -178,6 +178,7 @@ jobs:
           }
           verify().catch(error => { console.error(error.message); process.exitCode = 1; });
           NODE
+          ELECTRON_RUN_AS_NODE=1 "$runtime" "$GITHUB_WORKSPACE/distribution/linux/check-runtime.cjs"
       - name: Run platform tests and native checks on each real architecture
         run: |
           mkdir -p resources

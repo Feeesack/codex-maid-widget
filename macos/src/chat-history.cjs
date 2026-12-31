@@ -55,8 +55,13 @@ class ChatHistory {
   _workerRequest(method, args, timeoutMs = 1500) {
     if (!this.worker) {
       if (this.closed && !this.closeInFlight) this.closePromise = null;
-      const { Worker } = require('node:worker_threads');
-      this.worker = new Worker(path.join(__dirname, 'chat-history-worker.cjs'), { workerData: { projectRoot: this.journal.root, hasMemory: !!this.memory, semanticOptions: this.semanticOptions } }); this.worker.unref();
+      const file = path.join(__dirname, 'chat-history-worker.cjs');
+      const workerData = { projectRoot: this.journal.root, hasMemory: !!this.memory, semanticOptions: this.semanticOptions };
+      const resourceRoot = require('./chat-semantic.cjs').discoverResources(this.semanticOptions);
+      this.worker = resourceRoot
+        ? require('./chat-history-process.cjs').forkHistory(file, { ...workerData, semanticOptions: { ...this.semanticOptions, resourceRoot } })
+        : new (require('node:worker_threads').Worker)(file, { workerData });
+      this.worker.unref();
       this.worker.on('message', value => { if (value.health) { this.healthState = value.health; this._notifyHealth(); } const pending = this.workerPending.get(value.id); if (!pending) return; this.workerPending.delete(value.id); clearTimeout(pending.timer); value.error ? pending.reject(Object.assign(new Error(value.error), { code: value.error })) : pending.resolve(value.result); });
        this.worker.on('error', () => { for (const pending of this.workerPending.values()) { clearTimeout(pending.timer); pending.reject(Object.assign(new Error('CHAT_HISTORY_WORKER_FAILED'), { code: 'CHAT_HISTORY_WORKER_FAILED' })); } this.workerPending.clear(); this.worker = null; });
     }

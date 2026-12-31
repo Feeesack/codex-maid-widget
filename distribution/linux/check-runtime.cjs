@@ -8,9 +8,10 @@ const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
 
 async function check() {
-  assert.equal(process.platform, 'linux');
+  assert.ok(['linux', 'darwin'].includes(process.platform));
   assert.ok(process.versions.electron && process.getuid() !== 0);
-  const resources = path.join(path.dirname(fs.realpathSync(process.execPath)), 'resources');
+  const executableDirectory = path.dirname(fs.realpathSync(process.execPath));
+  const resources = path.resolve(executableDirectory, process.platform === 'darwin' ? '../Resources' : 'resources');
   const root = path.join(resources, 'app.asar', 'src');
   const load = createRequire(path.join(root, 'entry.cjs'));
   const runtime = createRequire(path.join(resources, 'loader.cjs'));
@@ -28,7 +29,7 @@ async function check() {
     for (const day of ['01', '02']) {
       const stamp = '2026-10-' + day + 'T12:00:00+08:00';
       const conversation = createConversation({ root: project.root, startedAt: stamp,
-        timezone: 'Asia/Shanghai', nativeThreadId: 'synthetic-linux-' + day });
+        timezone: 'Asia/Shanghai', nativeThreadId: 'synthetic-' + process.platform + '-' + day });
       commitCheckpoint({ root: project.root, conversation, sourceComplete: true, trigger: 'new-conversation',
         records: [
           { turn: { id: 'T1', observed_at: null } },
@@ -49,7 +50,7 @@ async function check() {
       } finally { await history.close(); }
     }
     console.log('PASS Electron', process.versions.electron, 'Sharp', runtime('sharp').versions.sharp,
-      'and restarted Linux ONNX processes');
+      'and restarted ONNX processes', process.platform, process.arch);
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
 }
 
